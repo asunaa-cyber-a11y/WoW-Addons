@@ -1,0 +1,2 @@
+-- The client restores the declared saved variables before ADDON_LOADED.
+-- MBT reads the tables and stores its own copies.

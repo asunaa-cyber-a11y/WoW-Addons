@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: MBT Legacy Settings Reader
+## Notes: Loads legacy saved variables for the MBT profile import.
+## DefaultState: enabled
+## SavedVariables: MSBTProfiles_SavedVars, MSBT_SavedMedia
+## SavedVariablesPerCharacter: MSBTProfiles_SavedVarsPerChar
+
+ReadSettings.lua
