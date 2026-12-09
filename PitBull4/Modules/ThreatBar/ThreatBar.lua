@@ -13,6 +13,12 @@ PitBull4_ThreatBar:SetDefaults({
 	size = 1,
 	position = 5,
 	show_solo = false,
+	gradient = false,
+	gradient_background = false,
+	gradient_fill_color = {0, 0, 0},
+	gradient_low = {0, 1, 0},
+	gradient_mid = {1, 1, 0},
+	gradient_high = {1, 0, 0},
 })
 
 function PitBull4_ThreatBar:OnEnable()
@@ -71,21 +77,69 @@ function PitBull4_ThreatBar:GetExampleValue(frame)
 	return EXAMPLE_VALUE
 end
 
-function PitBull4_ThreatBar:GetColor(frame, value)
-	if frame.guid then
-		local _, status = UnitDetailedThreatSituation(frame.unit, "target")
-		if status then
-			return GetThreatStatusColor(status)
-		end
-	end
-	return GetThreatStatusColor(0)
+local function public_gradient(db, value)
+    local t = math.max(0, math.min(100, value)) / 50
+    local a, b = db.gradient_low, db.gradient_mid
+    if t > 1 then a, b, t = db.gradient_mid, db.gradient_high, t - 1 end
+    return a[1] + (b[1]-a[1])*t, a[2] + (b[2]-a[2])*t, a[3] + (b[3]-a[3])*t
 end
-function PitBull4_ThreatBar:GetExampleColor(frame, value)
-	return GetThreatStatusColor(0)
+
+function PitBull4_ThreatBar:GetColor(frame, value)
+    local db = self:GetLayoutDB(frame)
+    if db.gradient then
+        if value == nil then value = self:GetValue(frame) end
+        if type(value) == "number" then return public_gradient(db, value * 100) end
+    end
+    if frame.guid then
+        local _, status = UnitDetailedThreatSituation(frame.unit, "target")
+        if status then return GetThreatStatusColor(status) end
+    end
+    return GetThreatStatusColor(0)
+end
+function PitBull4_ThreatBar:GetExampleColor(frame)
+    local db = self:GetLayoutDB(frame)
+    if db.gradient then return public_gradient(db, EXAMPLE_VALUE * 100) end
+    return GetThreatStatusColor(0)
 end
 
 PitBull4_ThreatBar:SetLayoutOptionsFunction(function(self)
-	return "show_solo", {
+	local function color_option(key, name)
+        return {
+            type = "color", name = name,
+            disabled = function() return not PitBull4.Options.GetLayoutDB(self).gradient end,
+            get = function() return unpack(PitBull4.Options.GetLayoutDB(self)[key]) end,
+            set = function(_, r, g, b)
+                PitBull4.Options.GetLayoutDB(self)[key] = {r, g, b}
+                PitBull4.Options.UpdateFrames()
+            end,
+        }
+    end
+    return "gradient", {
+        name = "Gradient threat color",
+        desc = "Color by threat percentage. Takes priority over fixed custom colors while enabled.",
+        type = "toggle",
+        get = function() return PitBull4.Options.GetLayoutDB(self).gradient end,
+        set = function(_, v) PitBull4.Options.GetLayoutDB(self).gradient = v; PitBull4.Options.UpdateFrames() end,
+    }, "gradient_low", color_option("gradient_low", "Low threat (0%)"),
+    "gradient_mid", color_option("gradient_mid", "Medium threat (50%)"),
+    "gradient_high", color_option("gradient_high", "High threat (100%)"),
+    "gradient_background", {
+        name = "Custom fill / colored background",
+        desc = "Use a custom fill color and move the threat color to the empty portion only.",
+        type = "toggle",
+        get = function() return PitBull4.Options.GetLayoutDB(self).gradient_background end,
+        set = function(_, v) PitBull4.Options.GetLayoutDB(self).gradient_background = v; PitBull4.Options.UpdateFrames() end,
+    }, "gradient_fill_color", {
+        name = "Threat fill color", type = "color",
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+        get = function() return unpack(PitBull4.Options.GetLayoutDB(self).gradient_fill_color) end,
+        set = function(_, r, g, b) PitBull4.Options.GetLayoutDB(self).gradient_fill_color = {r, g, b}; PitBull4.Options.UpdateFrames() end,
+    }, "gradient_fill_alpha", {
+        name = "Threat fill opacity", type = "range", min = 0, max = 1, step = 0.01, bigStep = 0.05, isPercent = true,
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+        get = function() return PitBull4.Options.GetLayoutDB(self).alpha or 1 end,
+        set = function(_, v) PitBull4.Options.GetLayoutDB(self).alpha = v; PitBull4.Options.UpdateFrames() end,
+    }, "show_solo", {
 		name = L["Show when solo"],
 		desc = L["Show the threat bar even if you not in a group."],
 		type = "toggle",

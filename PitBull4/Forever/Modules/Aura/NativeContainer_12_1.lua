@@ -42,7 +42,6 @@ local OWN_GROUP_KEY = "pitbull_own"
 local OTHER_GROUP_KEY = "pitbull_other"
 local NATIVE_COUNT_FONT_CAP_RATIO = 0.55
 local NATIVE_DURATION_FONT_CAP_RATIO = 0.45
-local NATIVE_BORDER_TEXTURE = [[Interface\AddOns\PitBull4\Modules\Aura\border]]
 
 -- Patch 071 moved native AuraContainer duration text onto Blizzard's
 -- DurationTextBinding path and proved that the visible runtime timer was not the
@@ -152,15 +151,6 @@ local REQUIRED_BUTTON_METHODS = {
 	"SetApplicationCount",
 	"AddDispelTypeTexture",
 	"SetTooltipAnchorPoint",
-}
-
--- Keep Blizzard's 12.1.0.69111+ dispel-texture behavior explicit so a future
--- default change cannot silently alter PitBull's native aura presentation.
-local NATIVE_DISPEL_TEXTURE_OPTIONS = {
-	showAlways = false,
-	showWhenHarmful = true,
-	showWhenHelpful = false,
-	showWithoutDispelType = false,
 }
 
 local dispel_texture_style = Enum.CustomAuraButtonDispelTypeTextureStyle
@@ -294,104 +284,112 @@ local function get_native_text_db(db, rule, text_kind)
 	return rule_db and rule_db[text_kind] or nil
 end
 
-local function get_native_border_db(db, kind)
+-- Unit relationship is public only when the client permits it. Never branch on
+-- a secret value, and never read the protected aura's caster or dispel type.
+local function get_native_border_relationship(owner_frame)
+	local unit = get_unit_token(owner_frame)
+	if unit == "player" then return "friend" end
+	if type(_G.UnitIsFriend) == "function" then
+		local ok, friendly = pcall(_G.UnitIsFriend, "player", unit)
+		if ok and type(friendly) == "boolean" then
+			if type(_G.issecretvalue) == "function" then
+				local checked, secret = pcall(_G.issecretvalue, friendly)
+				if not checked or secret ~= false then return "friend" end
+			end
+			return friendly and "friend" or "enemy"
+		end
+	end
+	return "friend"
+end
+
+local function get_native_border_db(db, kind, ownership, relationship)
 	local borders = db and db.borders
-	if type(borders) ~= "table" then
-		return nil, nil, nil
-	end
-	if kind == "weapon" then
-		return borders.weapon_buffs, "weapon_buffs", nil
-	end
-
-	-- The protected container owns the aura record, so addon code cannot safely
-	-- distinguish the caster or relationship for every assigned button. Prefer
-	-- PitBull's "my aura on a friendly unit" presentation: this restores the
-	-- long-standing green own-buff border while keeping all secret data opaque.
-	local rule = kind == "debuff" and "my_debuffs" or "my_buffs"
-	local rule_db = borders[rule]
-	return rule_db and rule_db.friend or nil, rule, "friend"
-end
-
-local function get_native_border_color(border_db)
-	local profile = PitBull4_Aura.db and PitBull4_Aura.db.profile
-	local global = profile and profile.global
-	local colors = global and global.colors
-	local color_type = border_db and border_db.color_type
-	local color
-	if color_type == "custom" then
-		color = border_db.custom_color
-	elseif color_type == "type" then
-		color = colors and colors.type and colors.type.None
-	else
-		-- Caster and weapon-quality colors require protected per-aura metadata.
-		-- Use PitBull's configured "my caster" color as the safe native fallback.
-		color = colors and colors.caster and colors.caster.my
-	end
-	if type(color) ~= "table" then
-		return 1, 1, 1, 1
-	end
-	return tonumber(color[1]) or 1, tonumber(color[2]) or 1, tonumber(color[3]) or 1, tonumber(color[4]) or 1
-end
-
-local function add_native_pitbull_border(button, db, kind)
-	local border_db = get_native_border_db(db, kind)
-	if not border_db or not border_db.enabled then
-		return
-	end
-
-	-- This is deliberately not registered as a protected dispel texture. It is
-	-- an always-present visual child of the protected aura button, so it follows
-	-- the button's secret visibility without inspecting the assigned aura.
-	local border = button:CreateTexture(nil, "BORDER")
-	border:SetAllPoints(button)
-	border:SetTexture(NATIVE_BORDER_TEXTURE)
-	border:SetBlendMode("BLEND")
-	border:SetVertexColor(get_native_border_color(border_db))
-	border:Show()
+	if type(borders) ~= "table" then return nil end
+	if kind == "weapon" then return borders.weapon_buffs end
+	-- Combined groups cannot distinguish ownership. Use the own rule as the
+	-- shared style, but never represent an unknown caster as the player.
+	local rule = (ownership == "other" and "other_" or "my_") .. (kind == "debuff" and "debuffs" or "buffs")
+	return borders[rule] and borders[rule][relationship or "friend"]
 end
 
 local function ownership_style_enabled(db)
 	return db and db.ownership_style and db.ownership_style.enabled and true or false
 end
 
+local function rgba(color, r, g, b, a)
+	if type(color) ~= "table" then return r, g, b, a end
+	return tonumber(color[1]) or r, tonumber(color[2]) or g, tonumber(color[3]) or b, tonumber(color[4]) or a
+end
+
 local function get_ownership_color(db, ownership)
 	local style = db and db.ownership_style
 	local color = style and (ownership == "own" and style.own_color or style.other_color)
-	if type(color) ~= "table" then
-		if ownership == "own" then
-			return 0, 1, 0, 1
+	if ownership == "own" then return rgba(color, 0, 1, 0, 1) end
+	return rgba(color, 1, 0, 0, 1)
+end
+
+-- Read the equipped item, not the protected enchant aura. Forever uses
+-- C_Item.GetItemQualityColor; the old global may no longer exist.
+local function public_quality_number(value)
+	return not (_G.issecretvalue and _G.issecretvalue(value)) and type(value) == "number"
+end
+
+local function get_weapon_border_color(slot)
+	local quality
+	local item = _G.C_Item
+	if slot and type(_G.GetInventoryItemQuality) == "function" then
+		local ok, value = pcall(_G.GetInventoryItemQuality, "player", slot)
+		if ok and public_quality_number(value) and value >= 0 then quality = value end
+	end
+	if quality == nil and slot and type(_G.GetInventoryItemLink) == "function" then
+		local ok, link = pcall(_G.GetInventoryItemLink, "player", slot)
+		if ok and not (_G.issecretvalue and _G.issecretvalue(link)) and type(link) == "string" then
+			if item and type(item.GetItemQuality) == "function" then
+				local good, value = pcall(item.GetItemQuality, link)
+				if good and public_quality_number(value) and value >= 0 then quality = value end
+			end
+			local get_info = item and item.GetItemInfo or _G.GetItemInfo
+			if quality == nil and type(get_info) == "function" then
+				local good, _, _, value = pcall(get_info, link)
+				if good and public_quality_number(value) and value >= 0 then quality = value end
+			end
 		end
-		return 1, 0, 0, 1
 	end
-	return tonumber(color[1]) or 1, tonumber(color[2]) or 1, tonumber(color[3]) or 1, tonumber(color[4]) or 1
+	if quality ~= nil then
+		local get_color = item and item.GetItemQualityColor or _G.GetItemQualityColor
+		if type(get_color) == "function" then
+			local ok, r, g, b = pcall(get_color, quality)
+			if ok and public_quality_number(r) and public_quality_number(g) and public_quality_number(b) then
+				return r, g, b, 1
+			end
+		end
+		local color = _G.ITEM_QUALITY_COLORS and _G.ITEM_QUALITY_COLORS[quality]
+		if color and public_quality_number(color.r) and public_quality_number(color.g) and public_quality_number(color.b) then
+			return color.r, color.g, color.b, 1
+		end
+	end
+	-- Unknown item data must not be displayed as epic quality.
+	return 0.75, 0.75, 0.75, 1
 end
 
-local function add_native_ownership_border(button, db, ownership)
-	if not ownership_style_enabled(db) or (ownership ~= "own" and ownership ~= "other") then
-		return false
+local function get_native_border_color(db, border_db, ownership, weapon_slot)
+	local profile = PitBull4_Aura.db and PitBull4_Aura.db.profile
+	local global = profile and profile.global
+	local colors = global and global.colors
+	local color_type = border_db and border_db.color_type
+	if color_type == "custom" then
+		return rgba(border_db.custom_color, 0.75, 0.75, 0.75, 1)
+	elseif color_type == "type" then
+		return rgba(colors and colors.type and colors.type.None, 1, 1, 1, 1)
+	elseif color_type == "caster" then
+		if ownership == "combined" then return 1, 1, 1, 1 end
+		if ownership_style_enabled(db) then return get_ownership_color(db, ownership) end
+		local caster = colors and colors.caster
+		if ownership == "other" then return rgba(caster and caster.other, 1, 0, 0, 1) end
+		return rgba(caster and caster.my, 0, 1, 0, 1)
 	end
-	local border = button:CreateTexture(nil, "BORDER")
-	border:SetAllPoints(button)
-	border:SetTexture(NATIVE_BORDER_TEXTURE)
-	border:SetBlendMode("BLEND")
-	border:SetVertexColor(get_ownership_color(db, ownership))
-	border:Show()
-	return true
-end
-
--- A combined group has no public, per-button ownership metadata. Never color
--- every buff as "mine" or infer caster from protected aura data. Keep a
--- neutral border in strict mode, preserving the configured ownership toggle.
-local function add_native_combined_border(button, db)
-	if not ownership_style_enabled(db) then
-		return
-	end
-	local border = button:CreateTexture(nil, "BORDER")
-	border:SetAllPoints(button)
-	border:SetTexture(NATIVE_BORDER_TEXTURE)
-	border:SetBlendMode("BLEND")
-	border:SetVertexColor(1, 1, 1, 1)
-	border:Show()
+	if color_type == "weapon" then return get_weapon_border_color(weapon_slot) end
+	return 1, 1, 1, 1
 end
 
 local function get_ownership_icon_size(db, cfg, kind, ownership)
@@ -422,65 +420,137 @@ local function get_ownership_icon_size(db, cfg, kind, ownership)
 end
 
 local function native_border_hidden(style)
-	return style and (style.style == "none" or (style.style ~= "default" and style.thickness <= 0))
+	return style and (style.style == "none" or (tonumber(style.thickness) or 1) <= 0)
 end
 
-local function create_native_border_edges(button, size, thickness, inset, initialize)
-	inset = math.max(-10, math_min(tonumber(inset) or 0, (size - 1) / 2))
-	thickness = math_min(thickness, (size - 2 * inset) / 2)
+-- Convert physical pixels to local UI units. Use only the public owner-frame
+-- scale, never the protected aura's assigned data or geometry.
+local function native_border_pixel_size(owner_frame)
+	if not owner_frame or not owner_frame.GetEffectiveScale or not _G.GetPhysicalScreenSize then return 1 end
+	local ok, scale = pcall(owner_frame.GetEffectiveScale, owner_frame)
+	local screen_ok, _, height = pcall(_G.GetPhysicalScreenSize)
+	if not ok or not screen_ok then return 1 end
+	if _G.issecretvalue and (_G.issecretvalue(scale) or _G.issecretvalue(height)) then return 1 end
+	if type(scale) ~= "number" or scale <= 0 or type(height) ~= "number" or height <= 0 then return 1 end
+	return 768 / height / scale
+end
+
+-- Use the actual skinned icon bounds when public. Geometry is only used
+-- to clamp extreme settings; texture anchors continue to follow Masque.
+local function native_border_available_size(anchor, fallback)
+	if anchor and anchor.GetSize then
+		local ok, width, height = pcall(anchor.GetSize, anchor)
+		if ok and not (_G.issecretvalue and (_G.issecretvalue(width) or _G.issecretvalue(height)))
+			and type(width) == "number" and type(height) == "number" and width > 0 and height > 0 then
+			return math_min(width, height)
+		end
+	end
+	return fallback
+end
+
+local function native_border_geometry(size, thickness, inset, pixel, skinned)
+	pixel = pixel or 1
+	-- Thickness is a number of physical pixels, independent of UI scale.
+	local pixels = math_max(1, math_floor((tonumber(thickness) or 1) + 0.5))
+	local available = math_max(0, math_floor(size / pixel + 0.000001))
+	if available < 2 then return 0, 0 end
+	pixels = math_min(pixels, math_floor(available / 2))
+	-- Masque already insets the icon. Zero must mean the true inside edge,
+	-- not a second inset. The skin-specific setting is measured in pixels.
+	local requested = tonumber(inset) or 0
+	local inset_pixels = math_floor((skinned and requested or requested / pixel) + 0.5)
+	local min_inset = skinned and 0 or math.ceil(-10 / pixel)
+	local max_inset = math_max(0, math_floor((available - 2 * pixels) / 2))
+	inset_pixels = math_max(min_inset, math_min(max_inset, inset_pixels))
+	return inset_pixels * pixel, pixels * pixel
+end
+
+local function create_native_border_edges(anchor, parent, size, thickness, inset, initialize, sublevel, pixel, skinned, foreground)
+	inset, thickness = native_border_geometry(native_border_available_size(anchor, size), thickness, inset, pixel, skinned)
+	if thickness <= 0 then return end
 	for _, edge in ipairs({ "TOP", "BOTTOM", "LEFT", "RIGHT" }) do
-		local texture = button:CreateTexture(nil, "OVERLAY")
+		local texture = parent:CreateTexture(nil, foreground and "OVERLAY" or "ARTWORK", nil, sublevel or 0)
+		-- All four edges have the same integral physical-pixel thickness.
+		-- Snap endpoints consistently; side strips exclude the corners so a
+		-- translucent color is not blended twice there.
+		if texture.SetSnapToPixelGrid then texture:SetSnapToPixelGrid(true) end
+		if texture.SetTexelSnappingBias then texture:SetTexelSnappingBias(0) end
 		if edge == "TOP" or edge == "BOTTOM" then
 			local y = edge == "TOP" and -inset or inset
-			texture:SetPoint(edge .. "LEFT", button, edge .. "LEFT", inset, y)
-			texture:SetPoint(edge .. "RIGHT", button, edge .. "RIGHT", -inset, y)
+			texture:SetPoint(edge .. "LEFT", anchor, edge .. "LEFT", inset, y)
+			texture:SetPoint(edge .. "RIGHT", anchor, edge .. "RIGHT", -inset, y)
 			texture:SetHeight(thickness)
 		else
 			local x = edge == "LEFT" and inset or -inset
-			texture:SetPoint("TOP" .. edge, button, "TOP" .. edge, x, -inset - thickness)
-			texture:SetPoint("BOTTOM" .. edge, button, "BOTTOM" .. edge, x, inset + thickness)
+			texture:SetPoint("TOP" .. edge, anchor, "TOP" .. edge, x, -inset - thickness)
+			texture:SetPoint("BOTTOM" .. edge, anchor, "BOTTOM" .. edge, x, inset + thickness)
 			texture:SetWidth(thickness)
 		end
 		initialize(texture)
 	end
 end
 
-local function apply_custom_native_border(button, style, size)
-	if not style or style.style == "default" then return false end
-	if native_border_hidden(style) then return true end
-
-	if style.style == "blizzard" then
-		create_native_border_edges(button, size, style.thickness, style.inset, function(texture)
+local function apply_native_border(button, overlay, db, kind, ownership, relationship, size, icon, owner_frame, skinned, weapon_slot)
+	local style = db.native_borders and db.native_borders[kind] or {}
+	if native_border_hidden(style) then return end
+	local mode = style.style or "default"
+	local border_db = get_native_border_db(db, kind, ownership, relationship)
+	local thickness = style.thickness or 1
+	-- Never inherit the old outer-button inset into a skinned layout.
+	local inset = skinned and (style.inner_inset or 0) or (style.inset or 0)
+	local anchor = icon or button
+	local pixel = native_border_pixel_size(overlay.GetEffectiveScale and overlay or owner_frame)
+	local function solid(r, g, b, a)
+		create_native_border_edges(anchor, overlay, size, thickness, inset, function(texture)
+			texture:SetColorTexture(r, g, b, a)
+			if kind == "weapon" then texture:Show() end
+		end, kind == "weapon" and 6 or 0, pixel, skinned, kind == "weapon")
+	end
+	local function dispel()
+		-- Same protected PreserveAsset binding as DispelHighlights. Blizzard
+		-- supplies the type/color; no aura metadata is read by addon Lua.
+		create_native_border_edges(anchor, overlay, size, thickness, inset, function(texture)
 			texture:SetTexture([[Interface\Buttons\WHITE8X8]])
 			button:AddDispelTypeTexture(texture, BLIZZARD_AURA_BORDER_OPTIONS)
-		end)
-	else
-		local r, g, b, a = unpack(style.color)
-		create_native_border_edges(button, size, style.thickness, style.inset, function(texture)
-			texture:SetColorTexture(r, g, b, a)
-		end)
+		end, 1, pixel, skinned)
 	end
-	return true
+	-- Enchant slots have no aura dispel metadata. In particular, do not bind
+	-- a weapon border to AddDispelTypeTexture, which can hide it altogether.
+	if kind == "weapon" then
+		if mode == "solid" then
+			solid(rgba(style.color, 1, 1, 1, 1))
+		elseif mode == "blizzard" then
+			solid(get_weapon_border_color(weapon_slot))
+		elseif border_db and border_db.enabled then
+			if border_db.color_type == "custom" then
+				solid(get_native_border_color(db, border_db, ownership, weapon_slot))
+			else
+				solid(get_weapon_border_color(weapon_slot))
+			end
+		end
+		return
+	end
+	if mode == "solid" then
+		solid(rgba(style.color, 1, 1, 1, 1))
+	elseif mode == "blizzard" then
+		dispel()
+	elseif border_db and border_db.enabled then
+		solid(get_native_border_color(db, border_db, ownership))
+		if border_db.color_type == "type" then dispel() end
+	end
 end
 
-local function append_native_border_signature(parts, db, kind)
-	local style = db.native_borders and db.native_borders[kind]
-	if style and style.style ~= "default" then
-		local r, g, b, a = unpack(style.color)
-		parts[#parts + 1] = table_concat({
-			style.style, tostring(style.thickness), tostring(style.inset or 0), tostring(r), tostring(g), tostring(b), tostring(a),
-		}, ",")
-	end
-	local border_db, rule, relationship = get_native_border_db(db, kind)
-	local r, g, b, a = get_native_border_color(border_db)
+local function append_native_border_signature(parts, db, kind, ownership, relationship, weapon_slot)
+	local style = db.native_borders and db.native_borders[kind] or {}
+	local r, g, b, a = rgba(style.color, 1, 1, 1, 1)
+	local border_db = get_native_border_db(db, kind, ownership, relationship)
+	local br, bg, bb, ba = get_native_border_color(db, border_db, ownership, weapon_slot)
+	if kind == "weapon" and style.style == "blizzard" then br, bg, bb, ba = get_weapon_border_color(weapon_slot) end
 	parts[#parts + 1] = table_concat({
-		"border",
-		tostring(kind),
-		tostring(rule),
-		tostring(relationship),
-		tostring(border_db and border_db.enabled or false),
-		tostring(border_db and border_db.color_type or "none"),
-		tostring(r), tostring(g), tostring(b), tostring(a),
+		"border", kind, ownership, relationship, tostring(style.style or "default"),
+		tostring(style.thickness or 1), tostring(style.inset or 0), tostring(style.inner_inset or 0), tostring(r), tostring(g), tostring(b), tostring(a),
+		tostring(border_db and border_db.enabled or false), tostring(border_db and border_db.color_type or "none"),
+		tostring(br), tostring(bg), tostring(bb), tostring(ba),
 	}, ",")
 end
 
@@ -675,9 +745,10 @@ local function get_ownership_group_filters(db, cfg, is_buff, owner_frame)
 	if mode == "native-mine" then
 		return base_filter, nil, mode
 	end
-	-- Target ownership filters can overlap on Forever; use one native group.
+	-- Target ownership filters can overlap on Forever; use one native group
+	-- unless the user explicitly opts into separate dynamic-unit groups.
 	local unit = owner_frame and get_unit_token(owner_frame)
-	if unit == "target" or unit == "targettarget" or unit == "focus" or unit == "focustarget" then
+	if not (db and db.native_split_dynamic_ownership) and (unit == "target" or unit == "targettarget" or unit == "focus" or unit == "focustarget") then
 		return base_filter, nil, "native-target-combined:" .. mode
 	end
 	if db and db.native_strict_limit ~= false then
@@ -778,6 +849,13 @@ local function get_maximum_line_size(owner_frame, cfg, growth)
 	return side_size * percent
 end
 
+local function get_flow_spacing(cfg, growth)
+	local col = tonumber(cfg and cfg.col_spacing) or 0
+	local row = tonumber(cfg and cfg.row_spacing) or 0
+	if growth and growth.axis == "Vertical" then return row, col end
+	return col, row
+end
+
 local function get_size_to_fit(owner_frame, cfg, growth, base_size)
 	local size = tonumber(base_size) or tonumber(cfg and cfg.size) or 16
 	if not (cfg and cfg.size_to_fit) then
@@ -787,7 +865,7 @@ local function get_size_to_fit(owner_frame, cfg, growth, base_size)
 	if not maximum or maximum == math_huge or maximum <= 0 then
 		return size
 	end
-	local spacing = tonumber(cfg and cfg.col_spacing) or 0
+	local spacing = get_flow_spacing(cfg, growth)
 	-- Match Layout.lua's classic Size to fit calculation: determine how many
 	-- icons of the requested size fit on the configured side, then expand them
 	-- evenly to consume that side. Native own/other aura groups are calculated
@@ -884,7 +962,65 @@ custom_aura_combat:SetScript("OnEvent", function()
  for _, entry in pairs(custom_aura_icons) do pcall(entry.layer.Hide, entry.layer) end
 end)
 
-local function initialize_native_button(button, owner_frame, kind, ownership, registrations)
+-- Special-category borders use ordinary textures, never protected aura bindings.
+-- Poll public data only, sharing a scan for all visible buttons of a unit/layout.
+local special_border_buttons = setmetatable({}, { __mode = "k" })
+local special_border_ticker
+local function reset_special_border(entry, category)
+    entry.normal:SetShown(not category)
+    for key, layer in pairs(entry.layers) do layer:SetShown(key == category) end
+end
+local function refresh_special_borders()
+    local cache = {}
+    for icon, entry in pairs(special_border_buttons) do
+        local ok = pcall(function()
+            local category
+            if not _G.InCombatLockdown() and icon:IsVisible() then
+                local unit = get_unit_token(entry.owner)
+                local by_unit = cache[entry.db]
+                if not by_unit then by_unit = {}; cache[entry.db] = by_unit end
+                if not by_unit[unit] then by_unit[unit] = PitBull4_Aura:GetConsumableBorderIconMap(unit, entry.db) end
+                local texture = icon:GetTexture()
+                if public(texture) and (type(texture) == "number" or type(texture) == "string") then
+                    local candidate = by_unit[unit][texture]
+                    if candidate and entry.layers[candidate] then category = candidate end
+                end
+            end
+            reset_special_border(entry, category)
+        end)
+        if not ok then pcall(reset_special_border, entry, nil) end
+    end
+end
+local function register_special_borders(icon, button, normal, owner, db, size, skinned, registrations)
+    local layers = {}
+    local settings = db.consumable_borders
+    for _, kind in ipairs({"consumable", "food"}) do
+        local style = settings[kind]
+        if style.enabled then
+            local layer = _G.CreateFrame("Frame", nil, button)
+            layer:SetAllPoints(button)
+            layer:SetFrameLevel(normal:GetFrameLevel())
+            layer:EnableMouse(false)
+            local inset = skinned and style.inner_inset or style.inset
+            local r,g,b,a = rgba(style.color, 1, 1, 1, 1)
+            create_native_border_edges(icon, layer, size, style.thickness, inset, function(texture)
+                texture:SetColorTexture(r,g,b,a)
+            end, 0, native_border_pixel_size(layer), skinned)
+            layer:Hide()
+            layers[kind] = layer
+        end
+    end
+    special_border_buttons[icon] = {normal = normal, layers = layers, owner = owner, db = db, registrations = registrations}
+    if not special_border_ticker then
+        special_border_ticker = _G.C_Timer.NewTicker(0.25, refresh_special_borders)
+    end
+end
+local special_combat = _G.CreateFrame("Frame")
+special_combat:RegisterEvent("PLAYER_REGEN_DISABLED")
+special_combat:RegisterEvent("PLAYER_REGEN_ENABLED")
+special_combat:SetScript("OnEvent", refresh_special_borders)
+
+local function initialize_native_button(button, owner_frame, kind, ownership, registrations, relationship, layout_size, weapon_slot)
 	local surface_ok, surface_err = validate_button_surface(button)
 	if not surface_ok then
 		error(surface_err, 0)
@@ -892,10 +1028,8 @@ local function initialize_native_button(button, owner_frame, kind, ownership, re
 	local db = PitBull4_Aura:GetLayoutDB(owner_frame)
 	local is_buff = kind ~= "debuff"
 	local cfg = is_buff and db.layout.buff or db.layout.debuff
-	local size = get_ownership_icon_size(db, cfg, kind, ownership)
-	if kind ~= "weapon" then
-		size = get_size_to_fit(owner_frame, cfg, get_effective_layout(owner_frame, cfg).growth, size)
-	end
+	local size = layout_size or get_size_to_fit(owner_frame, cfg, get_effective_layout(owner_frame, cfg).growth,
+		kind == "weapon" and (tonumber(cfg.size) or 16) or get_ownership_icon_size(db, cfg, kind, ownership))
 	local show_cooldown, show_text = get_display_policy(owner_frame, db, kind)
 	local masque_active = false
 	local style = db.native_borders and db.native_borders[kind]
@@ -956,14 +1090,6 @@ local function initialize_native_button(button, owner_frame, kind, ownership, re
 	if kind ~= "weapon" then
 		pcall(register_custom_aura_icon, icon, button)
 	end
-	local custom_border = apply_custom_native_border(button, style, size)
-	if not masque_active and not custom_border then
-		if ownership == "combined" then
-			add_native_combined_border(button, db)
-		elseif not add_native_ownership_border(button, db, ownership) then
-			add_native_pitbull_border(button, db, kind)
-		end
-	end
 
 	local overlay = _G.CreateFrame("Frame", nil, button)
 	overlay:SetAllPoints(button)
@@ -979,6 +1105,7 @@ local function initialize_native_button(button, owner_frame, kind, ownership, re
 			cooldown:SetAllPoints(button)
 		end
 		cooldown:SetReverse(true)
+		PitBull4_Aura:ApplySwipeOpacity(cooldown, db)
 		cooldown:SetDrawEdge(false)
 		if cooldown.SetDrawSwipe then
 			cooldown:SetDrawSwipe(show_cooldown)
@@ -1037,11 +1164,30 @@ local function initialize_native_button(button, owner_frame, kind, ownership, re
 		end
 	end
 
-	if not masque_active and not border_hidden and not blizzard_border then
-		local dispel = button:CreateTexture(nil, "BORDER")
-		dispel:SetAllPoints(button)
-		button:AddDispelTypeTexture(dispel, NATIVE_DISPEL_TEXTURE_OPTIONS)
+	-- Follow the actual icon (including subsequent Masque skin changes),
+	-- rather than the outer button. No protected aura values are inspected.
+	local border_parent = overlay
+	if kind == "weapon" then
+		-- Keep the enchant border above native cooldowns and Masque's enchant
+		-- artwork, but below text (which stays on the existing overlay).
+		-- The edges themselves are anchored inside the skinned icon.
+		border_parent = _G.CreateFrame("Frame", nil, button)
+		border_parent:SetAllPoints(button)
+		border_parent:EnableMouse(false)
+		border_parent:SetFrameLevel(overlay:GetFrameLevel() + 1)
+		overlay:SetFrameLevel(border_parent:GetFrameLevel() + 1)
 	end
+	local special = db.consumable_borders
+	local has_special = kind == "buff" and special and (special.food.enabled or special.consumable.enabled)
+	if has_special then
+		border_parent = _G.CreateFrame("Frame", nil, button)
+		border_parent:SetAllPoints(button)
+		border_parent:SetFrameLevel(overlay:GetFrameLevel())
+		border_parent:EnableMouse(false)
+		overlay:SetFrameLevel(border_parent:GetFrameLevel() + 1)
+	end
+	apply_native_border(button, border_parent, db, kind, ownership, relationship or get_native_border_relationship(owner_frame), size, icon, owner_frame, masque_active, weapon_slot)
+	if has_special then register_special_borders(icon, button, border_parent, owner_frame, db, size, masque_active, registrations) end
 
 	button:SetTooltipAnchorPoint("ANCHOR_BOTTOMRIGHT", 0, 0)
 	if type(button.SetHideTooltipInCombat) == "function" then button:SetHideTooltipInCombat(false) end
@@ -1080,20 +1226,33 @@ local function get_signature(owner_frame, db, cfg, is_buff)
 		tostring(icon_size), tostring(cfg and cfg.my_size or 0), tostring(cfg and cfg.col_spacing or 0), tostring(cfg and cfg.row_spacing or 0),
 		tostring(cfg and cfg.size_to_fit or false), tostring(cfg and cfg.width_type or "percent"),
 		tostring(cfg and cfg.width or 0), tostring(cfg and cfg.width_percent or 0),
-		tostring(own_layout_size), tostring(other_layout_size),
+		tostring(own_layout_size), tostring(other_layout_size), tostring(native_border_pixel_size(owner_frame)),
 		tostring(db.zoom_aura), tostring(db.click_through), tostring(db.suppress_occ),
 		tostring(show_cooldown), tostring(show_text),
+		tostring(db.cooldown_swipe_opacity),
 		tostring(owner_frame and get_unit_token(owner_frame) == "player"),
 		tostring(is_buff and db.enabled_weapons or false),
 		tostring(is_buff and weapon_cooldown or false), tostring(is_buff and weapon_text or false),
 	}
-	append_native_border_signature(parts, db, kind)
+	local relationship = get_native_border_relationship(owner_frame)
+	local primary_ownership = other_filter and "own" or (filter_mode == "native-mine" and "own" or "combined")
+	append_native_border_signature(parts, db, kind, primary_ownership, relationship)
+	if is_buff and db.consumable_borders then
+		for _, category in ipairs({"consumable", "food"}) do
+			local style = db.consumable_borders[category]
+			local r,g,b,a = rgba(style.color, 1, 1, 1, 1)
+			parts[#parts+1] = table_concat({category, tostring(style.enabled), tostring(style.thickness),
+				tostring(style.inset), tostring(style.inner_inset), tostring(r), tostring(g), tostring(b), tostring(a), style.spell_ids or ""}, ",")
+		end
+	end
+	if other_filter then append_native_border_signature(parts, db, kind, "other", relationship) end
 	append_native_text_style_signature(parts, owner_frame, db, kind, "count", icon_size)
 	if show_text then
 		append_native_text_style_signature(parts, owner_frame, db, kind, "cooldown_text", icon_size)
 	end
 	if is_buff and get_unit_token(owner_frame) == "player" and db.enabled_weapons then
-		append_native_border_signature(parts, db, "weapon")
+		append_native_border_signature(parts, db, "weapon", "own", "friend", _G.INVSLOT_MAINHAND or 16)
+		append_native_border_signature(parts, db, "weapon", "own", "friend", _G.INVSLOT_OFFHAND or 17)
 		append_native_text_style_signature(parts, owner_frame, db, "weapon", "count", icon_size)
 		if weapon_text then
 			append_native_text_style_signature(parts, owner_frame, db, "weapon", "cooldown_text", icon_size)
@@ -1122,13 +1281,14 @@ local function configure_holder(holder, owner_frame, cfg)
 	return layout.point, layout
 end
 
-local function layout_options(cfg, is_buff, size_override, layout_index)
+local function layout_options(cfg, is_buff, size_override, layout_index, growth)
 	local element_size = tonumber(size_override) or tonumber(cfg and cfg.size) or 16
+	local element_spacing, line_spacing = get_flow_spacing(cfg, growth)
 	return {
-		elementSpacing = tonumber(cfg and cfg.col_spacing) or 0,
-		lineSpacing = tonumber(cfg and cfg.row_spacing) or 0,
-		groupSpacing = 0,
-		groupLineSpacing = 0,
+		elementSpacing = element_spacing,
+		lineSpacing = line_spacing,
+		groupSpacing = element_spacing,
+		groupLineSpacing = line_spacing,
 		forceNewLine = false,
 		elementWidth = element_size,
 		elementHeight = element_size,
@@ -1153,14 +1313,14 @@ local function configure_container_layout(container, owner_frame, db, cfg, is_bu
 	ok, err = call_method(container, "SetFlowLayoutMaximumLineSize", get_maximum_line_size(owner_frame, cfg, growth))
 	if not ok then return false, err end
 	local kind = is_buff and "buff" or "debuff"
-	local primary_filter, other_filter = get_ownership_group_filters(db, cfg, is_buff, owner_frame)
-	local primary_ownership = other_filter and "own" or (primary_filter:find("|PLAYER", 1, true) and "own" or "combined")
+	local primary_filter, other_filter, filter_mode = get_ownership_group_filters(db, cfg, is_buff, owner_frame)
+	local primary_ownership = other_filter and "own" or (filter_mode == "native-mine" and "own" or "combined")
 	local own_size = get_size_to_fit(owner_frame, cfg, growth, get_ownership_icon_size(db, cfg, kind, primary_ownership))
-	ok, err = call_method(container, "SetAuraGroupLayout", OWN_GROUP_KEY, layout_options(cfg, is_buff, own_size, 1))
+	ok, err = call_method(container, "SetAuraGroupLayout", OWN_GROUP_KEY, layout_options(cfg, is_buff, own_size, 1, growth))
 	if not ok then return false, err end
 	if other_filter then
 		local other_size = get_size_to_fit(owner_frame, cfg, growth, get_ownership_icon_size(db, cfg, kind, "other"))
-		ok, err = call_method(container, "SetAuraGroupLayout", OTHER_GROUP_KEY, layout_options(cfg, is_buff, other_size, 2))
+		ok, err = call_method(container, "SetAuraGroupLayout", OTHER_GROUP_KEY, layout_options(cfg, is_buff, other_size, 2, growth))
 		if not ok then return false, err end
 	end
 	return true, nil, layout
@@ -1174,14 +1334,18 @@ local function add_weapon_enchantments(container, owner_frame, db, cfg, registra
 	if type(slots) ~= "table" or type(container.AddItemEnchantment) ~= "function" then
 		return false
 	end
-	local options = {
-		hidePermanent = false,
-		initializeFrame = function(aura_button)
-			initialize_native_button(aura_button, owner_frame, "weapon", nil, registrations)
-		end,
-	}
-	container:AddItemEnchantment(slots.MainHand, options)
-	container:AddItemEnchantment(slots.OffHand, options)
+	local growth = get_effective_layout(owner_frame, cfg).growth
+	local weapon_size = get_size_to_fit(owner_frame, cfg, growth, tonumber(cfg and cfg.size) or 16)
+	local function options_for_slot(inventory_slot)
+		return {
+			hidePermanent = false,
+			initializeFrame = function(aura_button)
+				initialize_native_button(aura_button, owner_frame, "weapon", "own", registrations, "friend", weapon_size, inventory_slot)
+			end,
+		}
+	end
+	container:AddItemEnchantment(slots.MainHand, options_for_slot(_G.INVSLOT_MAINHAND or 16))
+	container:AddItemEnchantment(slots.OffHand, options_for_slot(_G.INVSLOT_OFFHAND or 17))
 	if type(_G.AuraContainerItemEnchantmentSortMethod) == "table" then
 		container:SetItemEnchantmentSortMethod(
 			enum_value(_G.AuraContainerItemEnchantmentSortMethod, "Slot", 0),
@@ -1189,7 +1353,7 @@ local function add_weapon_enchantments(container, owner_frame, db, cfg, registra
 		)
 	end
 	if type(_G.CustomAuraContainerItemEnchantmentPlacement) == "table" then
-		local item_layout = layout_options(cfg, true)
+		local item_layout = layout_options(cfg, true, weapon_size, 0, growth)
 		item_layout.layoutIndex = 0
 		item_layout.placement = enum_value(_G.CustomAuraContainerItemEnchantmentPlacement, "BeforeAuraGroups", 0)
 		container:SetItemEnchantmentLayout(item_layout)
@@ -1228,26 +1392,27 @@ local function create_native_group(owner_frame, db, is_buff)
 	local own_filter, other_filter, filter_mode = get_ownership_group_filters(db, cfg, is_buff, owner_frame)
 	local kind = is_buff and "buff" or "debuff"
 	local primary_ownership = other_filter and "own" or (filter_mode == "native-mine" and "own" or "combined")
+	local relationship = get_native_border_relationship(owner_frame)
 	local own_size = get_size_to_fit(owner_frame, cfg, effective_layout.growth, get_ownership_icon_size(db, cfg, kind, primary_ownership))
 	local other_size = get_size_to_fit(owner_frame, cfg, effective_layout.growth, get_ownership_icon_size(db, cfg, kind, "other"))
 	container:AddAuraGroup(OWN_GROUP_KEY, own_filter, {
 		maxFrameCount = is_buff and db.max_buffs or db.max_debuffs,
 		initializeFrame = function(aura_button)
-			initialize_native_button(aura_button, owner_frame, kind, primary_ownership, registrations)
+			initialize_native_button(aura_button, owner_frame, kind, primary_ownership, registrations, relationship, own_size)
 		end,
 		sortMethod = get_sort_method(cfg, is_buff),
 		sortDirection = get_sort_direction(cfg),
-		layout = layout_options(cfg, is_buff, own_size, 1),
+		layout = layout_options(cfg, is_buff, own_size, 1, effective_layout.growth),
 	})
 	if other_filter then
 		container:AddAuraGroup(OTHER_GROUP_KEY, other_filter, {
 			maxFrameCount = is_buff and db.max_buffs or db.max_debuffs,
 			initializeFrame = function(aura_button)
-				initialize_native_button(aura_button, owner_frame, kind, "other", registrations)
+				initialize_native_button(aura_button, owner_frame, kind, "other", registrations, relationship, other_size)
 			end,
 			sortMethod = get_sort_method(cfg, is_buff),
 			sortDirection = get_sort_direction(cfg),
-			layout = layout_options(cfg, is_buff, other_size, 2),
+			layout = layout_options(cfg, is_buff, other_size, 2, effective_layout.growth),
 		})
 	end
 	local has_weapon_enchants = is_buff and add_weapon_enchantments(container, owner_frame, db, cfg, registrations) or false
@@ -1285,6 +1450,11 @@ end
 local function hide_group(group)
 	if not group then
 		return
+	end
+	for icon, entry in pairs(special_border_buttons) do
+		if entry.registrations == group.masqueRegistrations then
+			special_border_buttons[icon] = nil
+		end
 	end
 	for proxy, masque_group in pairs(group.masqueRegistrations or {}) do
 		pcall(masque_group.RemoveButton, masque_group, proxy)
@@ -1517,14 +1687,23 @@ function PitBull4_Aura:Lorenzo121RefreshDynamicNativeUnit(unit)
 	if not self:Lorenzo121NativeRendererActive() or type(unit) ~= "string" then
 		return
 	end
+	local rebuild = {}
 	for frame, state in pairs(native_frames) do
 		-- frame.unit is PitBull-owned public configuration state; do not query or
 		-- compare the protected identity behind the unit token.
 		if frame and frame.unit == unit and state and state.groups then
-			refresh_dynamic_group(state.groups.buff)
-			refresh_dynamic_group(state.groups.debuff)
+			local db = self:GetLayoutDB(frame)
+			if not (_G.InCombatLockdown and _G.InCombatLockdown()) and
+				(group_needs_rebuild(state.groups.buff, frame, db, db.layout.buff, true) or
+				group_needs_rebuild(state.groups.debuff, frame, db, db.layout.debuff, false)) then
+				rebuild[#rebuild + 1] = frame
+			else
+				refresh_dynamic_group(state.groups.buff)
+				refresh_dynamic_group(state.groups.debuff)
+			end
 		end
 	end
+	for _, frame in ipairs(rebuild) do self:Update(frame) end
 end
 
 -- A roster refresh is limited to native containers that already exist.
@@ -1537,6 +1716,15 @@ function PitBull4_Aura:Lorenzo121RefreshRosterNativeUnits()
 			refresh_dynamic_group(state.groups.buff)
 			refresh_dynamic_group(state.groups.debuff)
 		end
+	end
+end
+
+function PitBull4_Aura:Lorenzo121WeaponEquipmentChanged(_, slot)
+	if slot ~= (_G.INVSLOT_MAINHAND or 16) and slot ~= (_G.INVSLOT_OFFHAND or 17) then return end
+	-- The existing PLAYER_REGEN_ENABLED handler refreshes pending changes.
+	if _G.InCombatLockdown and _G.InCombatLockdown() then return end
+	for frame in PitBull4:IterateFrames() do
+		if frame.unit == "player" then self:Update(frame) end
 	end
 end
 

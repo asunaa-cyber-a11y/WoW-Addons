@@ -70,6 +70,19 @@ function BagBarMod:SetupOptions()
 				set = function(info, state) self.db.profile.keyring = state; self.bar:FeedButtons(); self.bar:UpdateButtonLayout() end,
 			}
 			self.optionobject:AddElement("general", "keyring", keyring)
+			self.optionobject:AddElement("general", "keyringSize", {
+				type = "range",
+				order = 80.6,
+				name = "Keyring size",
+				desc = "Size of the keyring relative to the other bag buttons. 100% matches a normal bag slot. The other bags keep their positions.",
+				min = 0.5, max = 1, step = 0.05, isPercent = true,
+				get = function() return self.db.profile.keyringSize or 1 end,
+				set = function(_, value)
+					self.db.profile.keyringSize = value
+					self.bar:UpdateButtonLayout()
+				end,
+				disabled = function() return not self.db.profile.keyring or (InCombatLockdown and InCombatLockdown()) end,
+			})
 		end
 
 		self.disabledoptions = {

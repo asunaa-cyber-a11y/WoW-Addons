@@ -312,17 +312,23 @@ function BarModule:UpdateFrame(frame)
 
 	local texture, isAtlas = call_texture_function(self, frame)
 	control:SetStatusBarTexture(texture)
-	local r, g, b, a, protected_reaction_color = call_color_function(self, frame)
+	local r, g, b, a, protected_reaction_color = call_color_function(self, frame, value)
 	local original_r, original_g, original_b = r, g, b
-	r, g, b = appearance_color(db, r, g, b)
-	if isAtlas then
+    local swapped = db.gradient_background and (id == "PowerBar" or id == "CastBar" or id == "ThreatBar")
+    if swapped then
+        local color = db.gradient_fill_color or {0, 0, 0}
+        control:SetStatusBarColor(color[1], color[2], color[3], a)
+    elseif id == "HealthBar" and db.gradient_background then
+		control:SetStatusBarColor(r, g, b, a)
+	elseif isAtlas then
 		local ar, ag, ab = appearance_color(db, 1, 1, 1)
 		control:SetStatusBarColor(ar, ag, ab, a)
 	else
+		r, g, b = appearance_color(db, r, g, b)
 		control:GetStatusBarTexture():SetVertexColor(r, g, b, a)
 	end
 
-	if protected_reaction_color and update_protected_reaction_overlays(self, frame, control, a) then
+	if not swapped and protected_reaction_color and update_protected_reaction_overlays(self, frame, control, a) then
 		-- Neutral is the base layer. Hostile and friendly textures sit above it
 		-- and Blizzard selects their alpha without exposing the secret predicate
 		-- to addon Lua. Special-state layers (tapped/dead/disconnected) win last.
@@ -338,12 +344,36 @@ function BarModule:UpdateFrame(frame)
 	end
 
 	apply_background_texture(control, db, texture, isAtlas)
-	control:SetBackgroundColor(call_background_color_function(self, frame, original_r, original_g, original_b))
+    if swapped then
+        local br, bg, bb = appearance_color(db, original_r, original_g, original_b)
+        local background_alpha = db.background_alpha or 1
+        if id == "CastBar" and self.GetBackgroundColor then
+            local _, _, _, visibility = self:GetBackgroundColor(frame)
+            if visibility ~= nil then background_alpha = background_alpha * visibility end
+        end
+        -- RGB can be secret; do not compare or perform arithmetic on it.
+        control:SetBackgroundColor(br, bg, bb, background_alpha)
+    else
+        control:SetBackgroundColor(call_background_color_function(self, frame, original_r, original_g, original_b))
+    end
 
+	-- The cast bar can exist while idle with no icon. Text anchors must be
+	-- rebuilt when the icon appears/disappears or changes side, even if the
+	-- status bar itself is reused. Compare only public widget/layout state.
+	local cast_icon_was_shown, cast_icon_side, cast_icon_detached
+	if id == "CastBar" then
+		cast_icon_was_shown = not not (control.icon and control.icon:IsShown())
+		cast_icon_side = control.icon_position
+		cast_icon_detached = control.detached_icon
+	end
 	control:SetIcon(icon)
 	control:SetIconPosition(db.icon_on_left)
 	control:SetDetachedIcon(id == "CastBar" and db.detached_icon, db.detached_icon_side,
 		db.detached_icon_size, db.detached_icon_x, db.detached_icon_y)
+	local cast_icon_layout_changed = id == "CastBar" and (
+		cast_icon_was_shown ~= not not (control.icon and control.icon:IsShown())
+		or cast_icon_side ~= control.icon_position
+		or cast_icon_detached ~= control.detached_icon)
 
 	-- local reverse = db.reverse
 	-- if extra == Enum.StatusBarTimerDirection.RemainingTime then
@@ -364,7 +394,7 @@ function BarModule:UpdateFrame(frame)
 		if borders then borders:RefreshBarBorders(frame) end
 	end
 
-	return made_control
+	return made_control or cast_icon_layout_changed
 end
 
 --- Handle a new media key being added to SharedMedia
@@ -378,11 +408,24 @@ function BarModule:LibSharedMedia_Registered(event, mediatype, key)
 end
 
 
-function call_color_function(self, frame)
+function call_color_function(self, frame, value)
 	local unit = frame.unit
 	local bar_db = self:GetLayoutDB(frame)
 
 	local alpha = bar_db.alpha
+	if self.id == "HealthBar" and bar_db.gradient_background then
+		local color = bar_db.gradient_fill_color or {0, 0, 0}
+		return color[1], color[2], color[3], alpha
+	end
+	if self.id == "ThreatBar" and bar_db.gradient then
+        local r, g, b
+        if frame.unit and UnitExists(frame.unit) then
+            r, g, b = self:GetColor(frame, value)
+        else
+            r, g, b = self:GetExampleColor(frame)
+        end
+        return r, g, b, bar_db.alpha
+    end
 	local custom_color = bar_db.custom_color
 
 	if self.id == "CastBar" and bar_db.color_by_spell_school and self.GetSchoolColor then
@@ -522,16 +565,37 @@ function call_background_color_function(self, frame, fg_r, fg_g, fg_b)
 
 	local is_secret_fg_color = hasanysecretvalues(fg_r, fg_g, fg_b)
 	local alpha = bar_db.background_alpha
+	if self.id == "HealthBar" and bar_db.gradient_background and self.GetGradientBackgroundColor then
+		local r, g, b = self:GetGradientBackgroundColor(frame)
+		return r, g, b, alpha
+	end
 	local custom_background = bar_db.custom_background
 	local unit = frame.unit
+    if self.id == "ThreatBar" and bar_db.gradient and is_secret_fg_color then
+        if custom_background then return custom_background[1], custom_background[2], custom_background[3], alpha end
+        return 0.08, 0.08, 0.08, alpha
+    end
 
-	-- HealthBar empty space is deliberately identity-neutral. This applies both
-	-- in and out of combat so a hostile red, friendly blue/green, or neutral
-	-- yellow foreground never paints the missing-health region. Explicit layout
-	-- background colors continue to take precedence.
+	-- Match ordinary health colors to the power bar's darker background tint.
+	-- Keep explicit backgrounds and the inverted gradient mode independent.
 	if self.id == "HealthBar" then
 		if custom_background then
 			return custom_background[1], custom_background[2], custom_background[3], alpha
+		end
+		if bar_db.match_fill_background ~= false then
+			if not is_secret_fg_color and type(fg_r) == "number" and type(fg_g) == "number" and type(fg_b) == "number" then
+				return normal_to_bg_color(fg_r, fg_g, fg_b, alpha)
+			end
+			-- For a restricted health gradient, let the native curve generate the
+			-- darker RGB. Never calculate with secret colors or substitute a health
+			-- curve for a protected reaction/class color.
+			if is_secret_fg_color and self.GetMatchedBackgroundColor and unit
+				and not (wants_identity_color(bar_db) and PitBull4.Utils.IsUnitIdentitySecret(unit)) then
+				local ok, r, g, b = pcall(self.GetMatchedBackgroundColor, self, frame)
+				if ok and (issecretvalue(r) or type(r) == "number") then
+					return r, g, b, alpha
+				end
+			end
 		end
 		return 0.08, 0.08, 0.08, alpha
 	end
@@ -579,7 +643,9 @@ end
 
 function call_texture_function(self, frame)
 	local texture, isAtlas
-	if frame.unit and UnitExists(frame.unit) and self.GetTexture then
+    local db = self:GetLayoutDB(frame)
+    local swapped = db.gradient_background and (self.id == "PowerBar" or self.id == "CastBar" or self.id == "ThreatBar")
+	if not swapped and frame.unit and UnitExists(frame.unit) and self.GetTexture then
 		texture, isAtlas = self:GetTexture(frame)
 	end
 	if not texture and LibSharedMedia then

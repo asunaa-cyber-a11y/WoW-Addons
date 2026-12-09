@@ -59,6 +59,29 @@ local COLOR_DEFAULTS = {
 local GetTotemTimeLeft = _G.GetTotemTimeLeft
 local GetTotemInfo = _G.GetTotemInfo
 local GetTotemDuration = _G.GetTotemDuration
+local function secret(value)
+	return issecretvalue and issecretvalue(value) or false
+end
+local function public_number(value)
+	return not secret(value) and type(value) == "number"
+end
+local function get_duration(slot)
+	if not GetTotemDuration then return nil end
+	local ok, object = pcall(GetTotemDuration, slot)
+	if ok and not secret(object) then return object end
+end
+local function get_remaining(slot, object)
+	if object and object.GetRemainingDuration then
+		local ok, remaining = pcall(object.GetRemainingDuration, object)
+		if ok and (secret(remaining) or (public_number(remaining) and remaining > 0)) then
+			return remaining, true
+		end
+	end
+	if GetTotemTimeLeft then
+		local ok, remaining = pcall(GetTotemTimeLeft, slot)
+		if ok then return remaining end
+	end
+end
 
 -----------------------------------------------------------------------------
 
@@ -83,6 +106,12 @@ PitBull4_Totems:SetDefaults({
 	size = 2, -- default to a 200% scaling, the 100% seems way too tiny.
 	totem_spacing = 0,
 	totem_direction = "h",
+	custom_position = false,
+	custom_relative_to = "self",
+	custom_anchor = "BOTTOMLEFT",
+	custom_relative_point = "TOPLEFT",
+	custom_x = 0,
+	custom_y = 4,
 	timer_spiral = true,
 	suppress_occ = true,
 	timer_text = true,
@@ -108,10 +137,16 @@ PitBull4_Totems:SetDefaults({
 function PitBull4_Totems:OnEnable()
 	self:RegisterEvent("PLAYER_TOTEM_UPDATE")
 	self:RegisterEvent("PLAYER_ENTERING_WORLD", "ForceSilentTotemUpdate")
-	if ClassicExpansionAtLeast(LE_EXPANSION_MISTS_OF_PANDARIA) then
-		self:RegisterEvent("PLAYER_TALENT_UPDATE", "UpdateAll")
-	else
-		self:RegisterEvent("CHARACTER_POINTS_CHANGED", "UpdateAll")
+	self:RegisterEvent("SPELLS_CHANGED", "UpdateAll")
+	self:RegisterEvent("PLAYER_REGEN_ENABLED", "ForceSilentTotemUpdate")
+	-- Resolve frames that are created later (other addons, group members, etc.).
+	self.customPositionTimer = self:ScheduleRepeatingTimer("RefreshCustomPositions", 1)
+end
+
+function PitBull4_Totems:OnDisable()
+	if self.customPositionTimer then
+		self:CancelTimer(self.customPositionTimer)
+		self.customPositionTimer = nil
 	end
 end
 
@@ -133,9 +168,13 @@ end
 local function format_time(seconds)
 	-- Secret values must be detected before even comparing them with nil.
 	if issecretvalue and issecretvalue(seconds) then
-		return "%s", C_StringUtil.TruncateWhenZero(seconds)
+		if C_StringUtil and C_StringUtil.TruncateWhenZero then
+			local ok, formatted = pcall(C_StringUtil.TruncateWhenZero, seconds)
+			if ok then return "%s", formatted end
+		end
+		return ""
 	end
-	if seconds == nil then
+	if not public_number(seconds) or seconds <= 0 then
 		return ""
 	end
 	if seconds >= 86400 then
@@ -218,48 +257,58 @@ end
 --------------------------------------------------------------
 -- Totem Logic
 
--- Wrapper functions to simulate totems for config mode
-local MyGetTotemTimeLeft, MyGetTotemInfo
-do
-	local config_times = {}
-	function MyGetTotemTimeLeft(slot, frame)
-		-- Config mode must not inspect live totem values. GetTotemTimeLeft can
-		-- become secret in restricted 12.x contexts.
-		if frame.force_show then
-			if not config_times[slot] or config_times[slot] <= GetTime() then
-				config_times[slot] = ceil(GetTime()) + math.random(30, 120)
-			end
-			return max(0, config_times[slot] - GetTime())
-		end
-		return GetTotemTimeLeft(slot)
+-- Forever's haveTotem may mean reagent ownership, not a deployed totem.
+-- Only use readable deployment evidence for Lua state. Protected fields stay
+-- opaque and are sent directly to native display APIs where supported.
+local function read_slot(slot)
+	local have, name, startTime, duration, icon, modRate, spellID = GetTotemInfo(slot)
+	local object = get_duration(slot)
+	local remaining, nativeRemaining = get_remaining(slot, object)
+	local named = not secret(name) and type(name) == "string" and name ~= ""
+	local timed = public_number(remaining) and remaining > 0
+	local validTimes = public_number(startTime) and public_number(duration) and duration > 0
+	local rate = public_number(modRate) and modRate > 0 and modRate or 1
+	local publicEnd = validTimes and (startTime + duration / rate) or nil
+	if not timed and publicEnd and not secret(remaining) then
+		local estimated = publicEnd - GetTime()
+		if estimated > 0 then remaining, timed = estimated, true end
 	end
-
-	function MyGetTotemInfo(slot, frame)
-		-- Config mode uses wholly synthetic data. Never branch on GetTotemInfo
-		-- returns here: every return can be secret when the totem slot is secret.
-		if frame.force_show then
-			local t = ceil(GetTime())
-			local duration = math.random(30, 120)
-			config_times[slot] = t + duration
-			local name, icon
-			if REQUIRED_SPELL then
-				local spell = REQUIRED_SPELL[1]
-				name = C_Spell.GetSpellName(spell)
-				icon = C_Spell.GetSpellTexture(spell)
-			else
-				name, icon = "Fake Totem", CONFIG_MODE_ICON
-			end
-			return true, name, t, duration, icon
+	local protected = secret(name) or secret(remaining) or secret(startTime) or secret(duration) or secret(icon)
+	local state = "inactive"
+	if named or timed then
+		state = "active"
+	elseif protected then
+		if secret(have) then
+			state = "protected"
+		elseif have == true then
+			state = "unknown"
 		end
-		return GetTotemInfo(slot)
 	end
+	return { state = state, have = have, startTime = startTime, duration = duration,
+		icon = icon, modRate = modRate, spellID = spellID, object = object, remaining = remaining,
+		timed = timed, publicEnd = publicEnd, nativeRemaining = nativeRemaining }
 end
 
+-- Preview data is per button and never reads live totem APIs.
+local function preview_slot(button)
+	local now = GetTime()
+	if not button.preview_end or button.preview_end <= now then
+		button.preview_start = now
+		button.preview_duration = math.random(30, 120)
+		button.preview_end = now + button.preview_duration
+	end
+	local icon = CONFIG_MODE_ICON
+	if REQUIRED_SPELL and C_Spell and C_Spell.GetSpellTexture then
+		icon = C_Spell.GetSpellTexture(REQUIRED_SPELL[1]) or icon
+	end
+	return {state = "active", startTime = button.preview_start, duration = button.preview_duration,
+		icon = icon, modRate = 1, remaining = button.preview_end - now, timed = true}
+end
 
 function PitBull4_Totems:StartPulse(frame)
 	frame.pulse_stop_after_this = false
 	frame.pulse_start = true
-	frame.last_updated = 0
+	frame.last_update = 0
 end
 
 function PitBull4_Totems:StopPulse(frame)
@@ -267,7 +316,7 @@ function PitBull4_Totems:StopPulse(frame)
 	frame.pulse_start = false
 	frame.pulse_active = false
 	frame.pulse.icon:Hide()
-	frame.last_updated = 0
+	frame.last_update = 0
 end
 
 
@@ -281,89 +330,95 @@ local function set_totem_icon(button, icon)
 		texture = button:GetNormalTexture()
 	end
 	if texture then
-		texture:SetTexture(icon)
+		local ok = pcall(texture.SetTexture, texture, icon)
+		if not ok then texture:SetTexture(CONFIG_MODE_ICON) end
 	end
 end
 
-function PitBull4_Totems:ActivateTotem(slot, suppliedDurationObject, suppliedHaveTotem, useSecretHaveTotem)
-	local index = TOTEM_SLOT_TO_INDEX[slot]
-	for frame in PitBull4:IterateFramesForUnitID("player") do
-		if frame.Totems and frame.Totems.elements[index] then
-			local _, _, startTime, duration, icon = MyGetTotemInfo(slot, frame)
-			local durationObject
-			if not frame.force_show then
-				durationObject = suppliedDurationObject
-				if not durationObject and GetTotemDuration then
-					durationObject = GetTotemDuration(slot)
-				end
-			end
-
-			local element = frame.Totems.elements[index]
-			local tframe = element.frame
-			local tspiral = element.spiral
-
-			set_totem_icon(tframe, icon)
-			tframe.totem_icon = icon
-			tframe:Show()
-			if useSecretHaveTotem then
-				-- The public flag above tells us that suppliedHaveTotem is the
-				-- protected predicate. Never compare that value in Lua; pass it
-				-- straight to the C++ alpha sink. hide_inactive uses alpha 0
-				-- instead of Hide() because Lua may not inspect the secret boolean.
-				tframe:SetAlphaFromBoolean(suppliedHaveTotem, 1, tframe.hide_inactive and 0 or 0.5)
-			else
-				tframe:SetAlpha(1)
-			end
-			tframe.force_show = frame.force_show -- set configmode as a property of the frame, so the buttonscripts know about it
-			self:StopPulse(tframe)
-
-			tframe.border:Show()
-
-			if layout_option_get(frame, 'timer_text') then
-				if durationObject then
-					local remaining = durationObject:GetRemainingDuration()
-					element.text:SetFormattedText(format_time(remaining))
-				else
-					element.text:SetFormattedText(format_time(duration))
-				end
-			end
-
-			local cooldownReady = false
-			if durationObject and tspiral.SetCooldownFromDurationObject then
-				cooldownReady = pcall(tspiral.SetCooldownFromDurationObject, tspiral, durationObject, true)
-			else
-				-- Do the secrecy tests before any Lua comparison with the raw timing
-				-- values. Comparing a secret number even with nil is not permitted.
-				local startIsSecret = issecretvalue and issecretvalue(startTime)
-				local durationIsSecret = issecretvalue and issecretvalue(duration)
-				if not startIsSecret and not durationIsSecret and startTime ~= nil and duration ~= nil then
-					-- Legacy/config-mode fallback only for values proven non-secret.
-					cooldownReady = pcall(tspiral.SetCooldown, tspiral, startTime, duration)
-				end
-			end
-			tspiral:SetShown(cooldownReady and layout_option_get(frame, 'timer_spiral'))
-		end
+local function render_slot(module, frame, element, data)
+	local button, spiral, text = element.frame, element.spiral, element.text
+	button.force_show = frame.force_show
+	button.totem_state = data.state
+	button.totem_timed = data.timed
+	button.public_end = data.publicEnd
+	button.timer_elapsed = 0
+	if data.state == "inactive" then
+		module:StopPulse(button)
+		button:SetAlpha(0.5)
+		button:SetShown(not button.hide_inactive)
+		button.totem_icon = nil
+		set_totem_icon(button, CONFIG_MODE_ICON)
+		spiral:Hide()
+		text:SetText("")
+		return
 	end
+
+	local icon = data.icon
+	if not secret(icon) and (icon == nil or icon == 0 or icon == "") then
+		if public_number(data.spellID) and data.spellID > 0 and C_Spell and C_Spell.GetSpellTexture then
+			icon = C_Spell.GetSpellTexture(data.spellID)
+		end
+		if not secret(icon) and (icon == nil or icon == 0 or icon == "") then icon = CONFIG_MODE_ICON end
+	end
+	set_totem_icon(button, icon)
+	button.totem_icon = icon
+	button:Show()
+	if data.state == "protected" or data.state == "unknown" then
+		local inactiveAlpha = button.hide_inactive and 0 or 0.5
+		local ok = false
+		-- Prefer native duration presence over the reagent-ownership flag.
+		if data.object and data.object.IsZero and button.SetAlphaFromBoolean then
+			local success, zero = pcall(data.object.IsZero, data.object)
+			if success and (secret(zero) or type(zero) == "boolean") then
+				ok = pcall(button.SetAlphaFromBoolean, button, zero, inactiveAlpha, 1)
+			end
+		end
+		if not ok and data.state == "protected" and button.SetAlphaFromBoolean then
+			ok = pcall(button.SetAlphaFromBoolean, button, data.have, 1, inactiveAlpha)
+		end
+		if not ok then button:SetAlpha(inactiveAlpha) end
+	else
+		button:SetAlpha(1)
+	end
+	module:StopPulse(button)
+	button.border:Show()
+
+	if layout_option_get(frame, 'timer_text') then
+		text:SetFormattedText(format_time(data.remaining))
+	else
+		text:SetText("")
+	end
+	local ready = false
+	if data.object and spiral.SetCooldownFromDurationObject and (data.nativeRemaining or not data.publicEnd or not data.timed) then
+		ready = pcall(spiral.SetCooldownFromDurationObject, spiral, data.object, true)
+	end
+	if not ready and public_number(data.startTime) and public_number(data.duration) and data.duration > 0 then
+		local rate = public_number(data.modRate) and data.modRate > 0 and data.modRate or 1
+		ready = pcall(spiral.SetCooldown, spiral, data.startTime, data.duration, rate)
+	end
+	spiral:SetShown(ready and layout_option_get(frame, 'timer_spiral'))
 end
 
-function PitBull4_Totems:DeactivateTotem(slot)
+function PitBull4_Totems:RefreshSlot(slot, onlyFrame)
 	local index = TOTEM_SLOT_TO_INDEX[slot]
-	for frame in PitBull4:IterateFramesForUnitID("player") do
-		if frame.Totems and frame.Totems.elements[index] then
-			local element = frame.Totems.elements[index]
-
-			element.frame:SetAlpha(0.5)
-			element.frame.totem_icon = nil
-			if layout_option_get(frame, 'hide_inactive') then
-				element.frame:Hide()
-			end
-			self:StopPulse(element.frame)
-
-			element.spiral:Hide()
-
-			element.text:SetText("")
+	if not index or index > MAX_CLASS_TOTEMS then return end
+	local data
+	local function render_frame(frame)
+		if not frame.Totems or not frame.Totems.elements[index] then return end
+		local element = frame.Totems.elements[index]
+		if frame.force_show then
+			render_slot(self, frame, element, preview_slot(element.frame))
+		else
+			if not data then data = read_slot(slot) end
+			render_slot(self, frame, element, data)
 		end
 	end
+	if onlyFrame then
+		render_frame(onlyFrame)
+	else
+		for frame in PitBull4:IterateFramesForUnitID("player") do render_frame(frame) end
+	end
+	return data and data.state
 end
 
 --------------------------------------------------------------
@@ -398,13 +453,17 @@ end
 PitBull4_Totems.button_scripts = {}
 
 function PitBull4_Totems.button_scripts:OnClick(mouseButton)
-	if mouseButton == "RightButton" and self.slot and not self.force_show then
-		DestroyTotem(self.slot)
+	if mouseButton == "RightButton" and self.slot and not self.force_show and self.totem_state == "active" and DestroyTotem then
+		if GetTotemCannotDismiss then
+			local blocked = GetTotemCannotDismiss(self.slot)
+			if secret(blocked) or blocked then return end
+		end
+		pcall(DestroyTotem, self.slot)
 	end
 end
 
 function PitBull4_Totems.button_scripts:OnEnter()
-	if not self.force_show and self.slot and self.totem_tooltips then
+	if not self.force_show and self.slot and self.totem_tooltips and self.totem_state ~= "inactive" then
 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 		GameTooltip:SetTotem(self.slot)
 	end
@@ -425,56 +484,50 @@ end
 
 -- inline credits: Parts of the following function were heavily inspired by the addon CooldownButtons by Dodge (permission given)
 function PitBull4_Totems.button_scripts:OnUpdate(elapsed)
-	-- Update timer. Prefer the 12.x DurationObject so protected timing stays
-	-- inside Blizzard's secret-safe duration path.
-	local durationObject
-	if not self.force_show and GetTotemDuration then
-		durationObject = GetTotemDuration(self.slot)
-	end
-	local timeleft
-	if durationObject then
-		-- Do not put the returned number into an and/or expression: a secret
-		-- number must never be coerced into Lua control flow.
-		timeleft = durationObject:GetRemainingDuration()
-	else
-		timeleft = MyGetTotemTimeLeft(self.slot, self.owner)
-	end
-	local timeIsSecret = issecretvalue and issecretvalue(timeleft)
-
-	if layout_option_get(self.owner, 'timer_text') then
-		self.text:SetFormattedText(format_time(timeleft))
-	else
-		self.text:SetText("")
-	end
-
-	if timeIsSecret then
-		-- A secret remaining time may be rendered, but it must never drive Lua
-		-- comparisons or the expiry-pulse control flow. PLAYER_TOTEM_UPDATE owns
-		-- activation/deactivation; the native cooldown owns the visual timer.
-		if self.pulse_start or self.pulse_active then
+	if self.totem_state == "inactive" then return end
+	-- Poll timers at 10 Hz, not once per rendered frame. The native spiral
+	-- animates independently. Never expire a protected slot using Lua.
+	self.timer_elapsed = (self.timer_elapsed or 0) + elapsed
+	if self.timer_elapsed >= 0.1 then
+		self.timer_elapsed = 0
+		local timeleft
+		if self.force_show then
+			if self.preview_end <= GetTime() then
+				PitBull4_Totems:RefreshSlot(self.slot, self.owner)
+				return
+			end
+			timeleft = self.preview_end - GetTime()
+		else
+			timeleft = get_remaining(self.slot, get_duration(self.slot))
+			if not secret(timeleft) and self.public_end and (not public_number(timeleft) or timeleft <= 0) then
+				timeleft = max(0, self.public_end - GetTime())
+			end
+		end
+		if layout_option_get(self.owner, 'timer_text') then
+			self.text:SetFormattedText(format_time(timeleft))
+		else
+			self.text:SetText("")
+		end
+		if secret(timeleft) or self.totem_state ~= "active" then
+			if self.pulse_start or self.pulse_active then PitBull4_Totems:StopPulse(self) end
+			return
+		end
+		if public_number(timeleft) and timeleft > 0 then
+			self.totem_timed = true
+			if global_option_get('expiry_pulse') and timeleft < global_option_get('expiry_pulse_time') then
+				if not self.pulse_start then PitBull4_Totems:StartPulse(self) end
+			elseif self.pulse_start or self.pulse_active then
+				PitBull4_Totems:StopPulse(self)
+			end
+		elseif self.totem_timed and public_number(timeleft) then
+			-- Re-read the slot instead of treating a zero timer as proof of removal.
+			self.totem_timed = false
+			PitBull4_Totems:RefreshSlot(self.slot, self.owner)
+			return
+		elseif self.pulse_start or self.pulse_active then
 			PitBull4_Totems:StopPulse(self)
 		end
-		return
 	end
-
-	if timeleft and timeleft > 0 then
-		if global_option_get('expiry_pulse') and timeleft < global_option_get('expiry_pulse_time') then
-			PitBull4_Totems:StartPulse(self)
-		elseif self.pulse_start then
-			PitBull4_Totems:StopPulse(self)
-		end
-	else
-		-- Totem expired
-		PitBull4_Totems:StopPulse(self)
-		self:SetAlpha(0.5)
-		if layout_option_get(self.owner, 'hide_inactive') then
-			self:Hide()
-		end
-		self.text:SetText("")
-		self.spiral:Hide()
-		return
-	end
-
 
 	if self.last_update > elapsed then
 		self.last_update = self.last_update - elapsed
@@ -492,7 +545,9 @@ function PitBull4_Totems.button_scripts:OnUpdate(elapsed)
 			local pulse = self.pulse
 			if pulse then
 				pulse.scale = 1
-				pulse.icon:SetTexture(self.totem_icon)
+				if not pcall(pulse.icon.SetTexture, pulse.icon, self.totem_icon) then
+					pulse.icon:SetTexture(CONFIG_MODE_ICON)
+				end
 				self.pulse_active = true
 			end
 		else
@@ -530,51 +585,29 @@ end
 
 
 
+local last_public_state = {}
 function PitBull4_Totems:PLAYER_TOTEM_UPDATE(event, slot)
-	if not slot or slot < 1 or slot > MAX_TOTEMS then return end
-
-	-- Midnight 12.x: GetTotemInfo() can return a secret haveTotem predicate and
-	-- secret payload fields. First ask only whether the predicate itself is
-	-- secret; issecretvalue() returns a normal public boolean. If it is secret,
-	-- never branch on the value. Render/update the slot and pass the predicate
-	-- straight to SetAlphaFromBoolean instead.
-	local haveTotem = GetTotemInfo(slot)
-	local haveTotemIsSecret = issecretvalue and issecretvalue(haveTotem)
-	local durationObject = GetTotemDuration and GetTotemDuration(slot)
-
-	if haveTotemIsSecret then
-		self:ActivateTotem(slot, durationObject, haveTotem, true)
-		return
-	end
-
-	-- Outside a restricted/secret context the legacy behavior is still safe,
-	-- including hiding inactive slots and the optional removal sound.
-	if haveTotem then
-		self:ActivateTotem(slot, durationObject)
-	else
-		self:DeactivateTotem(slot)
-
-		if global_option_get('death_sound') and event then
-			local soundpath
-			if LibSharedMedia then
-				local selected = global_option_get("sound_slot"..tostring(slot))
-				local available = LibSharedMedia:HashTable("sound")
-				if available then
-					soundpath = available[selected]
-					if not soundpath then
-						for _, path in pairs(available) do
-							soundpath = path
-							break
-						end
-					end
-				end
-			end
-			if soundpath then PlaySoundFile(soundpath) end
+	if secret(slot) or not slot or slot < 1 or slot > MAX_TOTEMS then return end
+	local state = self:RefreshSlot(slot)
+	if not state then return end
+	local previous = last_public_state[slot]
+	last_public_state[slot] = state
+	-- Sound only on a known active-to-inactive transition. Reagent changes,
+	-- login scans and protected states must not produce false removal sounds.
+	if event and previous == "active" and state == "inactive" and global_option_get('death_sound') and LibSharedMedia then
+		local selected = global_option_get("sound_slot"..tostring(slot))
+		local available = LibSharedMedia:HashTable("sound")
+		local soundpath = available and available[selected]
+		if not soundpath and available then
+			local _, fallback = next(available)
+			soundpath = fallback
 		end
+		if soundpath then PlaySoundFile(soundpath) end
 	end
 end
 
 function PitBull4_Totems:ForceSilentTotemUpdate()
+	self:RefreshCustomPositions()
 	for i = 1, MAX_TOTEMS do
 		self:PLAYER_TOTEM_UPDATE(nil, i) -- we intentionally send a nil event (to avoid sounds)
 	end
@@ -583,6 +616,107 @@ end
 
 
 
+
+-- Custom anchors retain the original parent, visibility, icon scaling and timers.
+-- Only the outer indicator is positioned here; the ordinary layout engine skips it.
+local anchor_points = {
+	TOPLEFT = "Top-left", TOP = "Top", TOPRIGHT = "Top-right",
+	LEFT = "Left", CENTER = "Center", RIGHT = "Right",
+	BOTTOMLEFT = "Bottom-left", BOTTOM = "Bottom", BOTTOMRIGHT = "Bottom-right",
+}
+local own_anchors = { HealthBar = "Own health bar", PowerBar = "Own power bar",
+	CastBar = "Own cast bar", Portrait = "Own portrait" }
+
+local function resolve_custom_anchor(frame, key)
+	if key == "self" then return frame end
+	if key:sub(1, 1) == "b" then
+		local id = key:sub(2)
+		if own_anchors[id] then return frame[id] end
+		return nil
+	end
+	if key:sub(1, 1) == "~" then
+		local name = key:sub(2)
+		-- Also support named children such as PitBull4_Frames_player.HealthBar.
+		local target = _G[name]
+		if target then return target end
+		local object = _G
+		for part in name:gmatch("[^.]+") do
+			if type(object) ~= "table" and type(object) ~= "userdata" then return nil end
+			object = object[part]
+			if secret(object) or not object then return nil end
+		end
+		if object ~= _G then return object end
+		return nil
+	end
+	local relative, kind = PitBull4.Utils.GetRelativeFrame(key)
+	if kind == "f" and relative then relative = relative[1] end
+	return relative
+end
+
+local function valid_custom_anchor(target, bar)
+	if secret(target) or (type(target) ~= "table" and type(target) ~= "userdata") then return false end
+	if not target.GetObjectType or not target.GetPoint or not target.GetParent then return false end
+	-- Do not anchor to the indicator itself or any of its children.
+	local current = target
+	while current do
+		if current == bar then return false end
+		current = current:GetParent()
+	end
+	return true
+end
+
+function PitBull4_Totems:ApplyCustomPosition(frame)
+	local bar = frame.Totems
+	if not bar then return end
+	local db = self:GetLayoutDB(frame)
+	if not db.custom_position then
+		bar.customPositionState = nil
+		return
+	end
+	-- External anchors can be protected. Never change them during combat.
+	if InCombatLockdown() then return end
+	local key = db.custom_relative_to or "self"
+	local ok, target = pcall(resolve_custom_anchor, frame, key)
+	if not ok then target = nil end
+	local valid, usable = pcall(valid_custom_anchor, target, bar)
+	if not valid or not usable then target = frame end
+	local point = anchor_points[db.custom_anchor] and db.custom_anchor or "BOTTOMLEFT"
+	local relative_point = anchor_points[db.custom_relative_point] and db.custom_relative_point or "TOPLEFT"
+	-- Same icon scale as the ordinary indicator layout, regardless of row count.
+	local scale = (frame.layout_db.indicator_size or 15) * (db.size or 2) / TOTEM_SIZE
+	if not public_number(scale) or scale <= 0 then scale = 1 end
+	local x, y = (db.custom_x or 0) / scale, (db.custom_y or 4) / scale
+	local state = bar.customPositionState
+	if state and state.target == target and state.point == point and state.relative_point == relative_point
+		and state.x == x and state.y == y and state.scale == scale then return end
+	bar:SetScale(scale)
+	bar:ClearAllPoints()
+	local anchored = pcall(bar.SetPoint, bar, point, target, relative_point, x, y)
+	if not anchored then
+		-- A rejected or circular anchor falls back to the player frame.
+		bar:ClearAllPoints()
+		local fallback = pcall(bar.SetPoint, bar, point, frame, relative_point, x, y)
+		if not fallback then
+			bar:ClearAllPoints()
+			if not pcall(bar.SetPoint, bar, point, UIParent, relative_point, x, y) then return end
+		end
+	end
+	bar.customPositionState = { target = target, point = point, relative_point = relative_point,
+		x = x, y = y, scale = scale }
+end
+
+function PitBull4_Totems:RefreshCustomPositions()
+	if InCombatLockdown() then return end
+	for frame in PitBull4:IterateFramesForUnitID("player") do
+		if frame.Totems and frame.layout_db and frame.classification_db then
+			if self:GetLayoutDB(frame).custom_position then
+				self:ApplyCustomPosition(frame)
+			elseif frame.Totems.customPositionState then
+				frame:UpdateLayout(false)
+			end
+		end
+	end
+end
 
 function PitBull4_Totems:BuildFrames(frame)
 	if not frame or frame.Totems then
@@ -636,6 +770,8 @@ function PitBull4_Totems:BuildFrames(frame)
 		-- Allocate the public normal texture once. Runtime totem fileIDs can be
 		-- secret, so updates use Texture:SetTexture() via set_totem_icon().
 		frm:SetNormalTexture(CONFIG_MODE_ICON)
+		frm.totem_state = "inactive"
+		frm.preview_end = nil
 
 		-------------------------------
 		-- totem slot border frame
@@ -668,10 +804,10 @@ function PitBull4_Totems:BuildFrames(frame)
 		--------------------
 		-- Text frame
 		if not elements[i].textFrame then
-			elements[i].textFrame = PitBull4.Controls.MakeFrame(frame)
+			elements[i].textFrame = PitBull4.Controls.MakeFrame(frm)
 		end
 		local textFrame = elements[i].textFrame
-		textFrame:SetScale(max(0.01,frm:GetScale()))
+		textFrame:SetScale(1)
 		textFrame:SetAllPoints(frm)
 		textFrame:SetFrameLevel(spiral:GetFrameLevel() + 1)
 
@@ -795,6 +931,9 @@ function PitBull4_Totems:UpdateFrame(frame)
 		elements[i].frame.hide_inactive = layout_option_get(frame, 'hide_inactive')
 		elements[i].frame.totem_tooltips = layout_option_get(frame, 'totem_tooltips')
 		elements[i].spiral:SetShown(layout_option_get(frame, 'timer_spiral'))
+		local hide_countdown = layout_option_get(frame, 'suppress_occ')
+		elements[i].spiral:SetHideCountdownNumbers(hide_countdown)
+		elements[i].spiral.noCooldownCount = hide_countdown or nil
 
 		-- UpdateIconColor
 		elements[i].frame.border:Hide()
@@ -831,13 +970,8 @@ function PitBull4_Totems:UpdateFrame(frame)
 		frame.Totems.height = lbreak + ((lbreak-1)*(tspacing/TOTEM_SIZE))
 	end
 
-	if frame.force_show then
-		for i = 1, MAX_CLASS_TOTEMS do
-			-- Config mode is synthetic; never inspect live GetTotemInfo values.
-			self:ActivateTotem(elements[i].frame.slot)
-		end
-	else
-		self:ForceSilentTotemUpdate()
+	for i = 1, MAX_CLASS_TOTEMS do
+		self:RefreshSlot(elements[i].frame.slot, frame)
 	end
 
 	return created
@@ -852,11 +986,19 @@ function PitBull4_Totems:ClearFrame(frame)
 	for i = 1, MAX_CLASS_TOTEMS do
 		local element = frame.Totems.elements[i]
 
-		if element.pulse and element.pulse.icon then
-			element.pulse.icon = element.pulse.icon:Delete()
-		end
-		if element.pulse then
-			element.pulse = element.pulse:Delete()
+		local button = element.frame
+		if button then
+			button:SetScript("OnUpdate", nil)
+			button:SetScript("OnClick", nil)
+			button:SetScript("OnEnter", nil)
+			button:SetScript("OnLeave", nil)
+			button.UpdateTooltip = nil
+			if button.pulse then
+				if button.pulse.icon then button.pulse.icon = button.pulse.icon:Delete() end
+				button.pulse = button.pulse:Delete()
+			end
+			if button.border then button.border = button.border:Delete() end
+			button.totem_icon, button.owner, button.slot, button.spiral, button.text = nil, nil, nil, nil, nil
 		end
 		if element.text then
 			element.text = element.text:Delete()
@@ -876,6 +1018,7 @@ function PitBull4_Totems:ClearFrame(frame)
 		end
 	end
 
+	frame.Totems.customPositionState = nil
 	frame.Totems.background = frame.Totems.background:Delete()
 	frame.Totems = frame.Totems:Delete()
 
@@ -899,7 +1042,66 @@ PitBull4_Totems:SetLayoutOptionsFunction(function(self)
 	end
 
 
-	return 'totem_spacing', {
+
+	local function custom_disabled(info)
+		return disabled(info) or InCombatLockdown() or not PitBull4.Options.GetLayoutDB(self).custom_position
+	end
+	local function point_option(name, order)
+		return { type = "select", name = name, order = order, values = anchor_points,
+			get = get, set = set, disabled = custom_disabled }
+	end
+	local function offset_option(name, order, limit)
+		return { type = "range", name = name, order = order, min = -limit, max = limit,
+			softMin = -500, softMax = 500, step = 1, bigStep = 5,
+			get = get, set = set, disabled = custom_disabled }
+	end
+	local function anchor_values()
+		local values = { ["0"] = "Game window", self = "Own unit frame", ["~"] = "Custom frame name" }
+		for id, name in pairs(own_anchors) do values["b"..id] = name end
+		for name, db in pairs(PitBull4.db.profile.units) do
+			if db.enabled then values["S"..name] = name end
+		end
+		for name, db in pairs(PitBull4.db.profile.groups) do
+			if db.enabled then
+				values["g"..name] = name.." (entire group)"
+				values["f"..name] = name.." (first frame)"
+			end
+		end
+		local current = PitBull4.Options.GetLayoutDB(self).custom_relative_to
+		if current and current:sub(1,1) ~= "~" and not values[current] then
+			values[current] = current.." (unavailable)"
+		end
+		return values
+	end
+
+	return 'custom_positioning', {
+		type = "group", name = "Independent positioning", inline = true, order = 11,
+		args = {
+			custom_position = { type = "toggle", name = "Enable independent positioning", order = 1, width = "full",
+				desc = "Position the totem bar independently of the normal indicator layout. The player frame remains its visibility parent.",
+				get = get, set = set, disabled = function(info) return disabled(info) or InCombatLockdown() end },
+			custom_relative_to = { type = "select", name = "Anchor to", order = 2, width = "double", values = anchor_values,
+				get = function() local key = PitBull4.Options.GetLayoutDB(self).custom_relative_to; return key:sub(1,1) == "~" and "~" or key end,
+				set = set, disabled = custom_disabled },
+			custom_name = { type = "input", name = "Custom frame name", order = 3, width = "full",
+				desc = "Use /fstack to find a frame name, e.g. BT4Bar1, Minimap or a named child. Missing or invalid anchors fall back to the player frame.",
+				get = function() return PitBull4.Options.GetLayoutDB(self).custom_relative_to:sub(2) end,
+				set = function(_, value) PitBull4.Options.GetLayoutDB(self).custom_relative_to = "~"..value:match("^%s*(.-)%s*$"); PitBull4.Options.UpdateFrames() end,
+				hidden = function() return PitBull4.Options.GetLayoutDB(self).custom_relative_to:sub(1,1) ~= "~" end,
+				disabled = custom_disabled },
+			custom_anchor = point_option("Totem bar anchor point", 4),
+			custom_relative_point = point_option("Target anchor point", 5),
+			custom_x = offset_option("Horizontal offset", 6, 3000),
+			custom_y = offset_option("Vertical offset", 7, 2000),
+			reset_position = { type = "execute", name = "Reset position", order = 8, disabled = custom_disabled,
+				func = function()
+					local db = PitBull4.Options.GetLayoutDB(self)
+					db.custom_relative_to, db.custom_anchor, db.custom_relative_point = "self", "BOTTOMLEFT", "TOPLEFT"
+					db.custom_x, db.custom_y = 0, 4
+					PitBull4.Options.UpdateFrames()
+				end },
+		},
+	}, 'totem_spacing', {
 		type = 'range',
 		name = L["Totem spacing"],
 		desc = L["Sets the size of the gap between the totem icons."],

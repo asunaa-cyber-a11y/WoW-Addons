@@ -173,7 +173,7 @@ PitBull4.Controls.MakeNewControlType("Aura", "Button", function(control)
 	control.overlay = overlay
 	overlay:SetAllPoints(control)
 
-	local border = PitBull4.Controls.MakeTexture(control, "BORDER")
+	local border = PitBull4.Controls.MakeTexture(overlay, "ARTWORK")
 	control.border = border
 	border:SetAllPoints(control)
 	border:SetTexture(border_path)
@@ -234,7 +234,8 @@ end, function(control)
 		group:AddButton(control, {
 			Icon = control.texture,
 			Cooldown = control.cooldown,
-			Border = control.border,
+			Border = false,
+			IconBorder = false,
 			-- Count = control.count_text,
 			-- Duration = control.cooldown_text,
 		}, "Legacy")

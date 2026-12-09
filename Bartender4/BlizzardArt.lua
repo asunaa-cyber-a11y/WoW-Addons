@@ -11,22 +11,29 @@ local L = LibStub("AceLocale-3.0"):GetLocale("Bartender4")
 -- fetch upvalues
 local Bar = Bartender4.Bar.prototype
 
--- Resolve the theme and its own saved size for this profile.
+-- Resolve class and material independently; original saved theme IDs retain their meaning.
 local function ResolveCapTheme(config)
-	if config.capTheme == "PALADIN" or config.capTheme == "MOONKIN" then
-		return config.capTheme
+	local theme = config.capTheme
+	if theme == "PALADIN" or theme == "MOONKIN" or theme == "PALADIN_IRON" or theme == "MOONKIN_IRON" then
+		return theme
 	end
 	local _, class = UnitClass("player")
-	return class == "PALADIN" and "PALADIN" or "MOONKIN"
+	local family = class == "PALADIN" and "PALADIN" or "MOONKIN"
+	return theme == "AUTO_IRON" and (family .. "_IRON") or family
 end
 
 local function CapScaleKey(config)
-	return ResolveCapTheme(config) == "PALADIN" and "paladinCapScale" or "moonkinCapScale"
+	local theme = ResolveCapTheme(config)
+	return (theme == "PALADIN" or theme == "PALADIN_IRON") and "paladinCapScale" or "moonkinCapScale"
 end
 
--- Custom transparent endcaps, with a per-profile theme or automatic class selection.
+-- Original and forged-iron textures use separate files.
+local capTexturePrefixes = {
+	MOONKIN = "Moonkin", PALADIN = "Paladin",
+	MOONKIN_IRON = "MoonkinIron", PALADIN_IRON = "PaladinIron",
+}
 local function SetCustomCap(cap, side, config)
-	local prefix = ResolveCapTheme(config) == "PALADIN" and "Paladin" or "Moonkin"
+	local prefix = capTexturePrefixes[ResolveCapTheme(config)]
 	cap:SetTexture("Interface\\AddOns\\Bartender4\\Artwork\\" .. prefix .. side .. ".tga")
 	cap:SetTexCoord(0, 1, 0, 1)
 end
@@ -42,6 +49,8 @@ local defaults = { profile = Bartender4.Util:Merge({
 	capTheme = "AUTO",
 	paladinCapScale = 2,
 	moonkinCapScale = 1,
+	endcapSpacing = 0, oneBarEndcapSpacing = 0, framedEndcapSpacing = 0,
+	independentCaps = { initialized = false, enabled = true, swapArtwork = false, equalHorizontalGaps = false, pairCenterX = 0, pairHalfGap = 250, spacing = 0, verticalSpacing = 0, verticalOffsetMigrated = false, alignHorizontally = false, baseSize = 128, leftX = -320, leftY = 160, rightX = 320, rightY = 160 },
 	leftCapX = 0, leftCapY = 0, rightCapX = 0, rightCapY = 0,
 	oneBarleftCapX = 0, oneBarleftCapY = 0, oneBarrightCapX = 0, oneBarrightCapY = 0,
 	framedleftCapX = 0, framedleftCapY = 0, framedrightCapX = 0, framedrightCapY = 0,
@@ -192,9 +201,39 @@ local function CapOffsetKey(config, side, axis)
 	return prefix .. side .. "Cap" .. axis
 end
 
+-- Spacing is a signed change in total separation, shared equally by both caps.
+-- Use the same layout buckets as the individual drag offsets.
+local function CapSpacingKey(config)
+	return config.artLayout == "ONEBAR" and "oneBarEndcapSpacing" or (config.endCapsOnly and "endcapSpacing" or "framedEndcapSpacing")
+end
+
+local function GetCapSpacing(config)
+	return math.max(-1000, math.min(1000, tonumber(config[CapSpacingKey(config)]) or 0))
+end
+
+function BlizzardArtMod:GetEndcapSpacing()
+	return GetCapSpacing(self.db.profile)
+end
+
+function BlizzardArtMod:SetEndcapSpacing(value)
+	if InCombatLockdown() then return end
+	local config = self.db.profile
+	config[CapSpacingKey(config)] = math.max(-1000, math.min(1000, tonumber(value) or GetCapSpacing(config)))
+	-- Move the existing handles only, without changing the bar or texture sizes.
+	local bar = self.bar
+	if bar and bar.capBasePoints then
+		for _, side in ipairs({"left", "right"}) do
+			if bar[side .. "CapHandle"] and bar.capBasePoints[side] and bar[side .. "Cap"]:IsShown() then
+				bar:PositionCapHandle(side)
+			end
+		end
+	end
+end
+
 function BlizzardArtMod:ResetCapOffsets()
 	if InCombatLockdown() then return end
 	local c = self.db.profile
+	c[CapSpacingKey(c)] = 0
 	for _, side in ipairs({"left", "right"}) do
 		c[CapOffsetKey(c, side, "X")] = 0
 		c[CapOffsetKey(c, side, "Y")] = 0
@@ -256,7 +295,7 @@ function BlizzardArt:PositionCapHandle(side)
 	local w, h = cap:GetSize()
 	if w > 0 and h > 0 then handle:SetSize(w, h) end
 	handle:ClearAllPoints()
-	local x = c[CapOffsetKey(c, side, "X")] or 0
+	local x = (c[CapOffsetKey(c, side, "X")] or 0) + (side == "left" and -1 or 1) * GetCapSpacing(c) / 2
 	local y = c[CapOffsetKey(c, side, "Y")] or 0
 	if c.endCapsOnly and c.artLayout ~= "ONEBAR" then
 		-- Preserve existing standalone positions from the previous release.
@@ -587,9 +626,275 @@ function BlizzardArt:ApplyConfig()
 		end
 		if MainMenuBarPerformanceBarFrame then MainMenuBarPerformanceBarFrame:Hide() end
 	end
-	self:UpdateCapHandles()
+	if not config.independentCaps.initialized then
+		self:UpdateCapHandles() -- capture the old screen positions for migration
+	end
+	self.leftCap:Hide()
+	self.rightCap:Hide()
+	if self.leftCapHandle then self.leftCapHandle:Hide() end
+	if self.rightCapHandle then self.rightCapHandle:Hide() end
 end
 
 BlizzardArt.ClickThroughSupport = false
 function BlizzardArt:ControlClickThrough()
+end
+
+
+-- Standalone decoration module. These frames are direct children of UIParent,
+-- never children of (or anchored to) any action bar or Blizzard artwork frame.
+local Endcaps = Bartender4:NewModule("IndependentEndcaps", "AceEvent-3.0")
+local sides = {"left", "right"}
+
+function Endcaps:Config()
+	return BlizzardArtMod.db.profile
+end
+
+-- Keep this controller alive even when the decorations themselves are disabled.
+-- Bartender calls ToggleModule for all modules on profile changes.
+function Endcaps:ToggleModule()
+end
+
+function Endcaps:InitializePositions()
+	local c = self:Config()
+	local d = c.independentCaps
+	-- Convert the old relative-height slider to a shared vertical offset.
+	-- Preserve existing visible positions and start the new slider at zero.
+	if not d.verticalOffsetMigrated then
+		if d.initialized and not d.alignHorizontally then
+			local old = tonumber(d.verticalSpacing) or 0
+			d.leftY, d.rightY = d.leftY - old / 2, d.rightY + old / 2
+		end
+		d.verticalSpacing = 0
+		d.verticalOffsetMigrated = true
+	end
+	if d.initialized then return end
+	local bar = BlizzardArtMod.bar
+	local parentScale = UIParent:GetEffectiveScale()
+	local centerX = UIParent:GetCenter()
+	local bottomY = UIParent:GetBottom()
+	local ratio = bar and bar:GetEffectiveScale() / parentScale or (tonumber(c.position.scale) or 1)
+	d.spacing = math.max(-1000, math.min(1000, GetCapSpacing(c) * ratio))
+	-- Match old visible locations and apparent size when available. If the old
+	-- art bar was disabled, start around the bottom center instead.
+	local sameProfile = bar and not bar.disabled and bar.config == c
+	local legacyBase = (c.artLayout == "MODERN" or c.artLayout == "MODERNARTCLASSIC") and (Bartender4.GameType.Forever and 95 or 98) or 128
+	d.baseSize = sameProfile and legacyBase * ratio or 128
+	for _, side in ipairs(sides) do
+		local sign = side == "left" and -1 or 1
+		local handle = sameProfile and bar[side .. "CapHandle"]
+		local x, y
+		if handle then x, y = handle:GetCenter() end
+		if x and y and centerX and bottomY then
+			d[side .. "X"] = x * ratio - centerX - sign * d.spacing / 2
+			d[side .. "Y"] = y * ratio - bottomY
+		else
+			d[side .. "X"] = sign * 320 + (tonumber(c[CapOffsetKey(c, side, "X")]) or 0) * ratio
+			d[side .. "Y"] = 160 + (tonumber(c[CapOffsetKey(c, side, "Y")]) or 0) * ratio
+		end
+	end
+	d.initialized = true
+end
+
+-- Visible alpha bounds of the supplied 1024x1024 textures (alpha >= 32).
+-- Use the inner edge, not the center of the padded square texture, for equal gaps.
+local visibleCapBounds = {
+	MOONKIN = {Left = {232, 1013}, Right = {12, 994}},
+	PALADIN = {Left = {502, 999}, Right = {21, 843}},
+	MOONKIN_IRON = {Left = {11, 1012}, Right = {10, 1014}},
+	PALADIN_IRON = {Left = {417, 1015}, Right = {9, 837}},
+}
+
+function Endcaps:ArtworkSide(side)
+	local c = self:Config()
+	local kind = c[side .. "Cap"]
+	if kind == "CUSTOM_LEFT" then return "Left" end
+	if kind == "CUSTOM_RIGHT" then return "Right" end
+	local useLeft = side == "left"
+	if c.independentCaps.swapArtwork then useLeft = not useLeft end
+	return useLeft and "Left" or "Right"
+end
+
+function Endcaps:InnerEdgeOffset(side)
+	local c = self:Config()
+	local size = c.independentCaps.baseSize * BlizzardArtMod:GetEndcapScale()
+	local kind = c[side .. "Cap"]
+	local bounds = visibleCapBounds[ResolveCapTheme(c)][self:ArtworkSide(side)]
+	-- Built-in lion texture is not bundled; use its full frame as a fallback.
+	if kind == "HUMAN" or kind == "NONE" then bounds = {0, 1024} end
+	return (bounds[side == "left" and 2 or 1] / 1024 - 0.5) * size
+end
+
+function Endcaps:HorizontalPosition(side)
+	local d = self:Config().independentCaps
+	local sign = side == "left" and -1 or 1
+	if d.equalHorizontalGaps then
+		return d.pairCenterX + sign * (d.pairHalfGap + d.spacing / 2) - self:InnerEdgeOffset(side)
+	end
+	return d[side .. "X"] + sign * d.spacing / 2
+end
+
+function Endcaps:CenterPair()
+	if InCombatLockdown() then return end
+	self:InitializePositions()
+	local d = self:Config().independentCaps
+	if not d.equalHorizontalGaps then
+		local leftEdge = self:HorizontalPosition("left") + self:InnerEdgeOffset("left")
+		local rightEdge = self:HorizontalPosition("right") + self:InnerEdgeOffset("right")
+		d.pairHalfGap = (rightEdge - leftEdge) / 2 - d.spacing / 2
+	end
+	-- Sample Bar 1's center once; the endcaps remain independent afterwards.
+	local bar = Bartender4.Bar.barregistry["1"]
+	local centerX = UIParent:GetCenter()
+	local x = bar and not bar.disabled and bar:GetCenter()
+	d.pairCenterX = x and centerX and (x * bar:GetEffectiveScale() / UIParent:GetEffectiveScale() - centerX) or 0
+	d.equalHorizontalGaps = true
+	self:ApplyConfig()
+end
+
+function Endcaps:SetEqualHorizontalGaps(enabled)
+	if InCombatLockdown() then return end
+	self:InitializePositions()
+	local d = self:Config().independentCaps
+	if enabled then
+		self:CenterPair()
+	elseif d.equalHorizontalGaps then
+		-- Bake the current positions back into free positioning without a jump.
+		d.leftX = self:HorizontalPosition("left") + d.spacing / 2
+		d.rightX = self:HorizontalPosition("right") - d.spacing / 2
+		d.equalHorizontalGaps = false
+		self:ApplyConfig()
+	end
+end
+
+function Endcaps:Position(side)
+	local d = self:Config().independentCaps
+	local f = self.frames[side]
+	local sign = side == "left" and -1 or 1
+	f:ClearAllPoints()
+	local y = d[side .. "Y"]
+	if d.alignHorizontally then y = (d.leftY + d.rightY) / 2 end
+	y = y + d.verticalSpacing
+	f:SetPoint("CENTER", UIParent, "BOTTOM", self:HorizontalPosition(side), y)
+end
+
+function Endcaps:SetHorizontalAlignment(enabled)
+	if InCombatLockdown() then return end
+	self:InitializePositions()
+	local d = self:Config().independentCaps
+	if enabled then
+		local y = (d.leftY + d.rightY) / 2
+		d.leftY, d.rightY = y, y
+	end
+	d.alignHorizontally = enabled
+	self:ApplyConfig()
+end
+
+function Endcaps:CreateCap(side)
+	local f = CreateFrame("Frame", nil, UIParent)
+	f:SetFrameStrata("LOW")
+	f:EnableMouse(false)
+	f.texture = f:CreateTexture(nil, "ARTWORK")
+	f.texture:SetAllPoints()
+	local h = CreateFrame("Button", nil, f)
+	h:SetAllPoints()
+	h:SetFrameStrata("HIGH")
+	h:RegisterForDrag("LeftButton")
+	h:EnableMouse(true)
+	local bg = h:CreateTexture(nil, "OVERLAY")
+	bg:SetAllPoints()
+	bg:SetColorTexture(0.25, 1, 0.25, 0.25)
+	local label = h:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	label:SetPoint("CENTER")
+	label:SetText(side == "left" and "Left endcap" or "Right endcap")
+	h:SetScript("OnDragStart", function(handle)
+		if Bartender4.Locked or InCombatLockdown() then return end
+		local x, y = GetCursorPosition()
+		local d = self:Config().independentCaps
+		local ox, oy = d[side .. "X"], d[side .. "Y"]
+		local originalHalfGap = d.pairHalfGap
+		if d.alignHorizontally then oy = (d.leftY + d.rightY) / 2 end
+		handle:SetScript("OnUpdate", function()
+			if Bartender4.Locked or InCombatLockdown() then handle:SetScript("OnUpdate", nil); return end
+			local nx, ny = GetCursorPosition()
+			local scale = UIParent:GetEffectiveScale()
+			if d.equalHorizontalGaps then
+				local sign = side == "left" and -1 or 1
+				d.pairHalfGap = originalHalfGap + sign * (nx - x) / scale
+				self:Position("left")
+				self:Position("right")
+			else
+				d[side .. "X"] = ox + (nx - x) / scale
+			end
+			local newY = oy + (ny - y) / scale
+			if d.alignHorizontally then
+				d.leftY, d.rightY = newY, newY
+				self:Position("left")
+				self:Position("right")
+			else
+				d[side .. "Y"] = newY
+				self:Position(side)
+			end
+		end)
+	end)
+	h:SetScript("OnDragStop", function(handle) handle:SetScript("OnUpdate", nil) end)
+	h:SetScript("OnHide", function(handle) handle:SetScript("OnUpdate", nil) end)
+	h:Hide()
+	f.handle = h
+	f:Hide()
+	return f
+end
+
+function Endcaps:UpdateHandles()
+	if not self.frames then return end
+	for _, side in ipairs(sides) do
+		local f = self.frames[side]
+		f.handle:SetShown(f:IsShown() and not Bartender4.Locked and not InCombatLockdown())
+	end
+end
+
+function Endcaps:OnEnable()
+	if not self.frames then
+		self.frames = {}
+		for _, side in ipairs(sides) do self.frames[side] = self:CreateCap(side) end
+		hooksecurefunc(Bartender4, "Unlock", function() self:UpdateHandles() end)
+		hooksecurefunc(Bartender4, "Lock", function() self:UpdateHandles() end)
+	end
+	self:RegisterEvent("PLAYER_REGEN_ENABLED", "ApplyConfig")
+	self:ApplyConfig()
+end
+
+function Endcaps:OnDisable()
+	if self.frames then
+		for _, side in ipairs(sides) do self.frames[side]:Hide() end
+	end
+end
+
+function Endcaps:ApplyConfig()
+	if InCombatLockdown() or not self.frames then return end
+	self:InitializePositions()
+	local c = self:Config()
+	local d = c.independentCaps
+	local size = d.baseSize * BlizzardArtMod:GetEndcapScale()
+	for _, side in ipairs(sides) do
+		local f = self.frames[side]
+		local kind = c[side .. "Cap"]
+		if kind == "HUMAN" then
+			f.texture:SetTexture("Interface\\MainMenuBar\\UI-MainMenuBar-EndCap-Human")
+			if side == "right" then f.texture:SetTexCoord(1, 0, 0, 1) else f.texture:SetTexCoord(0, 1, 0, 1) end
+		else
+			SetCustomCap(f.texture, self:ArtworkSide(side), c)
+		end
+		f:SetSize(size, size)
+		self:Position(side)
+		f:SetShown(d.enabled and kind ~= "NONE")
+	end
+	self:UpdateHandles()
+end
+
+function Endcaps:ResetPositions()
+	if InCombatLockdown() then return end
+	local d = self:Config().independentCaps
+	d.leftX, d.leftY, d.rightX, d.rightY, d.spacing, d.verticalSpacing = -320, 160, 320, 160, 0, 0
+	d.pairCenterX, d.pairHalfGap = 0, 250
+	self:ApplyConfig()
 end

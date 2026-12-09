@@ -38,17 +38,24 @@ PitBull4_Aura:SetDefaults({
 	-- own + other auras. Users can opt back into split ownership styling.
 	-- Weapon enchants are managed separately by Blizzard and not part of this cap.
 	native_strict_limit = true,
+	native_split_dynamic_ownership = false,
 	native_borders = {
 		["*"] = {
 			style = "default",
 			thickness = 1,
 			inset = 0,
+			inner_inset = 0,
 			color = { 1, 1, 1, 1 },
 		},
+	},
+	consumable_borders = {
+		consumable = { enabled = false, thickness = 2, inset = 0, inner_inset = 0, color = {1, 0.65, 0, 1}, spell_ids = "" },
+		food = { enabled = false, thickness = 2, inset = 0, inner_inset = 0, color = {0.3, 1, 0.4, 1}, spell_ids = "" },
 	},
 	zoom_aura = false,
 	click_through = false,
 	suppress_occ = false,
+	cooldown_swipe_opacity = -1,
 	cooldown = {
 		my_buffs = true,
 		my_debuffs = true,
@@ -145,7 +152,7 @@ PitBull4_Aura:SetDefaults({
 			width_percent = 0.50,
 			growth = "right_down",
 			sort = true,
-			sort_rule = "Default",
+			sort_rule = "Expiration",
 			reverse = false,
 			row_spacing = 0,
 			col_spacing = 0,
@@ -166,7 +173,7 @@ PitBull4_Aura:SetDefaults({
 			width_percent = 0.50,
 			growth = "left_down",
 			sort = true,
-			sort_rule = "Default",
+			sort_rule = "Expiration",
 			reverse = false,
 			col_spacing = 0,
 			row_spacing = 0,
@@ -381,6 +388,7 @@ PitBull4_Aura:SetColorOptionsFunction(function(self)
 		args = {
 			my = {
 				type = 'color',
+				hasAlpha = true,
 				name = L["Self"],
 				desc = L["Color for own buffs."],
 				get = get,
@@ -389,6 +397,7 @@ PitBull4_Aura:SetColorOptionsFunction(function(self)
 			},
 			other = {
 				type = 'color',
+				hasAlpha = true,
 				name = L["Others"],
 				desc = L["Color for others' buffs."],
 				get = get,
@@ -402,7 +411,7 @@ PitBull4_Aura:SetColorOptionsFunction(function(self)
 		name = L["Dispel type"],
 		inline = true,
 		args = {
-			Enrage = {
+			Bleed = {
 				type = 'color',
 				name = L["Bleed"],
 				desc = L["Color for bleed."],
@@ -862,7 +871,7 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				set = set_layout,
 				disabled = is_aura_disabled,
 				min = 4,
-				max = 48,
+				max = 64,
 				step = 1,
 				order = 0,
 			},
@@ -874,7 +883,7 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				set = set_layout,
 				disabled = is_aura_disabled,
 				min = 4,
-				max = 48,
+				max = 64,
 				step = 1,
 				order = 1,
 			},
@@ -1210,6 +1219,10 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 		PitBull4.Options.UpdateFrames()
 	end
 
+	local function native_border_options_hidden()
+		return not self.Lorenzo121IsClient or not self:Lorenzo121IsClient()
+	end
+
 	local function native_border_options(kind, name, order)
 		local function border()
 			return PitBull4.Options.GetLayoutDB(self).native_borders[kind]
@@ -1229,13 +1242,14 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 			name = name,
 			inline = true,
 			order = order,
+			hidden = native_border_options_hidden,
 			args = {
 				style = {
 					type = "select",
 					name = L["Style"],
 					values = {
-						default = L["Default"],
-						blizzard = L["Blizzard dispel colors"],
+						default = "Use Borders settings",
+						blizzard = kind == "weapon" and L["Weapon quality"] or L["Blizzard dispel colors"],
 						solid = L["Solid border"],
 						none = L["None"],
 					},
@@ -1246,25 +1260,35 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				thickness = {
 					type = "range",
 					name = L["Border thickness"],
-					min = 0, max = 2, step = 1,
+					desc = "Thickness in physical screen pixels, independent of aura size and UI scale.",
+					min = 0, max = 3, step = 1,
 					get = get_option, set = set_option,
 					disabled = function()
 						local style = border().style
-						return style ~= "solid" and style ~= "blizzard"
+						return style == "none"
 					end,
 					order = 2,
 				},
 				inset = {
 					type = "range",
 					name = "Border inset",
-					desc = "Positive values move the border inward; negative values move it outward. Zero preserves the original position.",
+					desc = "Inset for unskinned icons only, in UI units. Positive moves inward and negative moves outward. Masque uses the separate inner inset below.",
 					min = -10, max = 10, step = 0.5,
 					get = get_option, set = set_option,
 					disabled = function()
 						local style = border().style
-						return style ~= "solid" and style ~= "blizzard"
+						return style == "none"
 					end,
 					order = 2.5,
+				},
+				inner_inset = {
+					type = "range",
+					name = "Masque inner inset (pixels)",
+					desc = "Zero follows the inner edge of the skinned spell icon without covering the outer skin. Increase only to move the colored line further inside. Old border inset settings do not affect this value.",
+					min = 0, max = 4, step = 1,
+					get = get_option, set = set_option,
+					disabled = function() return border().style == "none" end,
+					order = 2.6,
 				},
 				color = {
 					type = "color",
@@ -1280,6 +1304,26 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				},
 			},
 		}
+	end
+
+	local function special_border_options(kind, name, order)
+		local function settings() return PitBull4.Options.GetLayoutDB(self).consumable_borders[kind] end
+		local function get(info) return settings()[info[#info]] end
+		local function set(info, value) settings()[info[#info]] = value; PitBull4.Options.UpdateFrames() end
+		local function disabled() return not settings().enabled end
+		return { type = "group", name = name, inline = true, order = order,
+			hidden = native_border_options_hidden, args = {
+				enabled = { type = "toggle", name = L["Enabled"], order = 1, get = get, set = set,
+					desc = "Replace the normal buff border for this category only. Disabled leaves the normal border unchanged." },
+				color = { type = "color", name = L["Custom color"], hasAlpha = true, order = 2, disabled = disabled,
+					get = function() return unpack(settings().color) end,
+					set = function(_, r,g,b,a) settings().color = {r,g,b,a or 1}; PitBull4.Options.UpdateFrames() end },
+				thickness = { type = "range", name = L["Border thickness"], min = 1, max = 3, step = 1, order = 3, get = get, set = set, disabled = disabled },
+				inner_inset = { type = "range", name = "Masque inner inset (pixels)", min = 0, max = 4, step = 1, order = 4, get = get, set = set, disabled = disabled },
+				inset = { type = "range", name = "Border inset", min = -10, max = 10, step = 0.5, order = 5, get = get, set = set, disabled = disabled },
+				spell_ids = { type = "input", name = "Additional buff spell IDs", width = "full", order = 6, get = get, set = set,
+					desc = "Enter comma-separated aura spell IDs, not item IDs. /pb4consumables lists readable active player buff IDs. Food IDs take priority over consumable IDs. Does not change sorting." },
+			} }
 	end
 
 	return 	true, 'display', {
@@ -1373,6 +1417,18 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				set = set_multi,
 				disabled = is_aura_disabled,
 				order = 5,
+			},
+			cooldown_swipe_opacity = {
+				type = 'range',
+				name = "Spiral darkness",
+				desc = "Adjust the opacity of the cooldown spiral. -0.05 or lower uses the default skin; 0 is transparent, 1 is fully opaque. Masque may restore its color when re-skinned.",
+				min = -0.05, max = 1, step = 0.05,
+				get = function(info) return math.max(-0.05, get(info) or -1) end,
+				set = function(info, value) set(info, value) end,
+				isPercent = true,
+				width = 'full',
+				disabled = is_aura_disabled,
+				order = 5.1,
 			},
 			suppress_occ = {
 				type = 'toggle',
@@ -1665,7 +1721,7 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 			apply_ownership_all = {
                 type = 'execute',
                 name = "Restore ownership colors on all layouts",
-                desc = "Apply this layout's own/other border colors to all saved layouts and switch ALL of them to split ownership mode. This restores separate colors on Party, Target and Focus, but disables the strict combined cap: each ownership group may show up to the configured maximum. No layouts or profiles are deleted.",
+                desc = "Apply this layout's own/other border colors to all saved layouts and switch ALL of them to split ownership mode. This enables separate ownership groups where supported, but disables the strict combined cap: each group may show up to the configured maximum. Target and Focus require the separate optional setting below. Color by must be Caster. No layouts or profiles are deleted.",
                 func = function()
                     lorenzo47_apply_aura_mode_to_layouts(self, PitBull4.Options.GetLayoutDB(self), false)
                 end,
@@ -1693,14 +1749,23 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
             },
 			strict_limit_notice = {
 				type = 'description',
-				name = "The strict combined aura limit uses a single protected group. Per-owner border colors and icon sizes are unavailable in that mode. To restore the classic ownership appearance, disable Strict combined aura limit under Display > Limit number of displayed auras.",
+				name = "Strict combined limit: Caster uses a neutral border and the own-aura rule is shared. Disable Strict combined aura limit under Display to distinguish own/other auras. Target and Focus also require the optional split setting below.",
 				hidden = function() return not PitBull4.Options.GetLayoutDB(self).native_strict_limit end,
 				order = 0,
 			},
+			split_dynamic = {
+				type = 'toggle',
+				name = "Separate own/other auras on Target and Focus",
+				desc = "Requires Strict combined aura limit to be off. Forever may return overlapping aura groups on these units; disable if duplicate icons appear. Unreachable party/raid units still use a combined group.",
+				get = function() return PitBull4.Options.GetLayoutDB(self).native_split_dynamic_ownership end,
+				set = function(_, value) PitBull4.Options.GetLayoutDB(self).native_split_dynamic_ownership = value; PitBull4.Options.UpdateFrames() end,
+				disabled = function() return PitBull4.Options.GetLayoutDB(self).native_strict_limit or (_G.InCombatLockdown and _G.InCombatLockdown()) end,
+				order = 0.5,
+			},
 			enabled = {
 				type = 'toggle',
-				name = L["Enable ownership borders"],
-				desc = L["Use a green border for your own buffs and debuffs and a red border for other players' auras by default."],
+				name = "Use layout-specific caster colors",
+				desc = "When Borders > Color by is Caster, use the two colors below. Disable to use the global Aura caster colors. Does not override Custom color or Dispel type.",
 				get = function() return PitBull4.Options.GetLayoutDB(self).ownership_style.enabled end,
 				set = function(_, value) PitBull4.Options.GetLayoutDB(self).ownership_style.enabled = value; PitBull4.Options.UpdateFrames() end,
 				order = 1,
@@ -1747,24 +1812,31 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 			},
 		},
 	},
-	'native_borders', {
-		type = "group",
-		name = L["Native aura borders"],
-		desc = L["Customize the borders drawn by the native aura renderer for this layout."],
-		hidden = function()
-			return not self.Lorenzo121IsClient or not self:Lorenzo121IsClient()
-		end,
-		args = {
-			buff = native_border_options("buff", L["Buffs"], 1),
-			debuff = native_border_options("debuff", L["Debuffs"], 2),
-			weapon = native_border_options("weapon", L["Weapon enchants"], 3),
-		},
-	},
 	'borders', {
 		type = 'group',
 		name = L["Borders"],
 		desc = L["Configure the borders that are applied around the auras."],
 		args = {
+			native_note = {
+				type = 'description',
+				name = "Forever: In the Border appearance sections below, set Style to Use Borders settings to apply the color rules here. Caster needs split ownership (see Aura ownership); combined groups share the own-aura rule. Dispel type uses Blizzard's protected colors, with the global Other color for untyped auras. Relationship changes that require rebuilding wait until combat ends.",
+				order = 0,
+			},
+			use_rules = {
+				type = 'execute',
+				name = "Use these border rules for all aura types",
+				desc = "Switch Buffs, Debuffs and Weapon enchants to Use Borders settings for this layout. Existing colors are preserved.",
+				func = function()
+					local db = PitBull4.Options.GetLayoutDB(self)
+					for _, kind in ipairs({"buff", "debuff", "weapon"}) do
+						local style = db.native_borders[kind]
+						style.style = "default"
+						if (style.thickness or 0) <= 0 then style.thickness = 1 end
+					end
+					PitBull4.Options.UpdateFrames()
+				end,
+				order = 0.5,
+			},
 			current_text = {
 				type = 'select',
 				name = L["Current border"],
@@ -1811,10 +1883,8 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				set = function(info, value)
 					local border_db = GetBorderDB()
 					border_db.color_type = value
-					if value == "custom" then
-						border_db.custom_color = { 0.75, 0.75, 0.75 }
-					else
-						border_db.custom_color = nil
+					if value == "custom" and not border_db.custom_color then
+						border_db.custom_color = { 0.75, 0.75, 0.75, 1 }
 					end
 
 					PitBull4.Options.UpdateFrames()
@@ -1836,12 +1906,13 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				type = 'color',
 				name = L["Custom color"],
 				desc = L["Set the color of the border."],
+				hasAlpha = true,
 				get = function(info)
-					return unpack(GetBorderDB().custom_color)
+					local color = GetBorderDB().custom_color or {0.75, 0.75, 0.75, 1}
+					return color[1], color[2], color[3], color[4] or 1
 				end,
 				set = function(info, r, g, b, a)
-					local color = GetBorderDB().custom_color
-					color[1], color[2], color[3], color[4] = r, g, b, a
+					GetBorderDB().custom_color = {r, g, b, a or 1}
 					PitBull4.Options.UpdateFrames()
 				end,
 				hidden = function(info)
@@ -1849,6 +1920,25 @@ PitBull4_Aura:SetLayoutOptionsFunction(function(self)
 				end,
 				order = 5,
 			},
+			appearance_header = {
+				type = 'header',
+				name = "Border appearance",
+				order = 6,
+				hidden = native_border_options_hidden,
+			},
+			appearance_note = {
+				type = 'description',
+				name = "Thickness and inset apply to all borders of the corresponding aura type in this layout. Solid, Blizzard dispel colors and None override the color rules above.",
+				order = 6.5,
+				hidden = native_border_options_hidden,
+			},
+			native_buff = native_border_options("buff", L["Buffs"], 7),
+			native_debuff = native_border_options("debuff", L["Debuffs"], 8),
+			native_weapon = native_border_options("weapon", L["Weapon enchants"], 9),
+			consumables_note = { type = "description", order = 9.5, hidden = native_border_options_hidden,
+				name = "Optional category overrides. Food and drink are separate from other consumables. Unknown, protected or ambiguous buffs retain normal borders. These settings do not change aura sorting or caps." },
+			consumable_border = special_border_options("consumable", "Consumables (excluding food and drink)", 10),
+			food_border = special_border_options("food", "Food and drink buffs", 11),
 		},
 	},
 	'filters', {

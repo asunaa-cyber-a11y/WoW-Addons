@@ -13,6 +13,9 @@ PitBull4_HealthBar:SetDescription(L["Show a bar indicating the unit's health."])
 PitBull4_HealthBar.allow_animations = true
 PitBull4_HealthBar:SetDefaults({
 	position = 1,
+	gradient_background = false,
+	match_fill_background = true,
+	gradient_fill_color = {0, 0, 0},
 	color_by_class = true,
 	hostility_color = true,
 	hostility_color_npcs = true,
@@ -90,6 +93,11 @@ function PitBull4_HealthBar:GetColor(frame, value)
 		return color[1], color[2], color[3], nil, true
 	end
 
+	return self:GetGradientBackgroundColor(frame, value)
+end
+
+function PitBull4_HealthBar:GetGradientBackgroundColor(frame, value)
+	value = value or EXAMPLE_VALUE
 	local high_r, high_g, high_b
 	local low_r, low_g, low_b
 	local colors = self.db.profile.global.colors
@@ -125,6 +133,49 @@ end
 function PitBull4_HealthBar:PLAYER_ALIVE()
 	guids_to_update[player_guid] = true
 end
+
+PitBull4_HealthBar:SetLayoutOptionsFunction(function(self)
+	return 'match_fill_background', {
+		name = "Match background to health color",
+		desc = "Use a darker version of the normal health fill, like the power bar. Disable for a neutral dark background. An explicit Custom background or gradient-background mode takes precedence. Protected reaction colors may use a neutral fallback.",
+		type = "toggle",
+		get = function() return PitBull4.Options.GetLayoutDB(self).match_fill_background ~= false end,
+		set = function(_, v)
+			PitBull4.Options.GetLayoutDB(self).match_fill_background = v
+			PitBull4.Options.UpdateFrames()
+		end,
+		hidden = function() return PitBull4.Options.GetLayoutDB(self).gradient_background end,
+	}, 'gradient_background', {
+		name = "Black health bar / gradient background",
+		desc = "Use a fixed, customizable remaining-health color (black by default) and color only missing health using the configured Full, Half and Empty health colors. Overrides class, reaction and standard custom colors while enabled.",
+		type = "toggle",
+		get = function() return PitBull4.Options.GetLayoutDB(self).gradient_background end,
+		set = function(info, value)
+			PitBull4.Options.GetLayoutDB(self).gradient_background = value
+			PitBull4.Options.UpdateFrames()
+		end,
+	}, 'gradient_fill_color', {
+		name = "Health fill color",
+		desc = "Color of the remaining health in gradient-background mode. Black by default.",
+		type = "color",
+		get = function() return unpack(PitBull4.Options.GetLayoutDB(self).gradient_fill_color or {0, 0, 0}) end,
+		set = function(_, r, g, b)
+			PitBull4.Options.GetLayoutDB(self).gradient_fill_color = {r, g, b}
+			PitBull4.Options.UpdateFrames()
+		end,
+		hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+	}, 'gradient_fill_alpha', {
+		name = "Health fill opacity",
+		desc = "Opacity of remaining health only. The gradient is restricted to the missing-health section, so it cannot show through the fill.",
+		type = "range", min = 0, max = 1, step = 0.01, bigStep = 0.05, isPercent = true,
+		get = function() return PitBull4.Options.GetLayoutDB(self).alpha or 1 end,
+		set = function(_, v)
+			PitBull4.Options.GetLayoutDB(self).alpha = v
+			PitBull4.Options.UpdateFrames()
+		end,
+		hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+	}
+end)
 
 PitBull4_HealthBar:SetColorOptionsFunction(function(self)
 	local function get(info)

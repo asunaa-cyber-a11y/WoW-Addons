@@ -787,6 +787,7 @@ local function set_aura(frame, db, aura_controls, aura, i, is_friend)
 		end
 	end
 
+	PitBull4_Aura:ApplySwipeOpacity(control.cooldown, db)
 	if db.cooldown[rule] and not lorenzo_patch105_skip_raid_buff_timers and control.duration and control.cooldown.SetCooldownFromDurationObject then
 		-- PitBull draws its own aura duration text. Hide native Cooldown countdown
 		-- numbers so permanent/secret zero-duration auras cannot leak Blizzard's
@@ -883,6 +884,13 @@ local function set_aura(frame, db, aura_controls, aura, i, is_friend)
 	else
 		border_db = db.borders[rule][is_friend and "friend" or "enemy"]
 	end
+	if who ~= "weapon" and aura.isHelpfulAura and db.consumable_borders then
+		local category = PitBull4_Aura:ClassifyConsumableBorder(aura, db)
+		local special = category and db.consumable_borders[category]
+		if special and special.enabled then
+			border_db = { enabled = true, color_type = "custom", custom_color = special.color }
+		end
+	end
 	if border_db.enabled then
 		local border = control.border
 		local colors = PitBull4_Aura.db.profile.global.colors
@@ -908,10 +916,13 @@ local function set_aura(frame, db, aura_controls, aura, i, is_friend)
 			border:SetVertexColor(color:GetRGB())
 
 		elseif color_type == "caster" then
-			border:SetVertexColor(unpack(colors.caster[who]))
+			local style = db.ownership_style
+			local color = style and style.enabled and (who == "my" and style.own_color or style.other_color) or colors.caster[who]
+			border:SetVertexColor(color[1], color[2], color[3], color[4] or 1)
 
-		elseif color_type == "custom" and border_db.custom_color then
-			border:SetVertexColor(unpack(border_db.custom_color))
+		elseif color_type == "custom" then
+			local color = border_db.custom_color or {0.75, 0.75, 0.75, 1}
+			border:SetVertexColor(color[1], color[2], color[3], color[4] or 1)
 		else
 			-- Unknown color type just set it to red, shouldn't actually ever get here.
 			border:SetVertexColor(1,0,0)

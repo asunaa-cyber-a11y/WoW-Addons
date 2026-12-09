@@ -130,6 +130,7 @@
 <Script file="Modules\ExperienceBar\ExperienceBar.lua"/>
 <Script file="Forever\Modules\HealthBar\HealthBar.lua"/>
 <Script file="Forever\Modules\HideBlizzard\HideBlizzard.lua"/>
+<Script file="Forever\Modules\HideBlizzardTotems\HideBlizzardTotems.lua"/>
 <Script file="Modules\HolyPower\HolyPower.lua"/>
 <Script file="Modules\HolyPower\Controls.lua"/>
 <Script file="Modules\HostilityFader\HostilityFader.lua"/>

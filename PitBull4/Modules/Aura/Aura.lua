@@ -78,3 +78,28 @@ function PitBull4_Aura:LibSharedMedia_Registered(event, mediatype, key)
 		self:UpdateAll()
 	end
 end
+
+
+-- Override only the cooldown swipe, never the icon or countdown text.
+-- Masque may reapply its own color; use its existing recursion guard when present.
+function PitBull4_Aura:ApplySwipeOpacity(cooldown, db)
+	if not cooldown or not cooldown.SetSwipeColor then return end
+	local opacity = tonumber(db.cooldown_swipe_opacity) or -1
+	local color = cooldown._MSQ_Color
+	if opacity < 0 then
+		if not cooldown.PB4CustomSwipe then return end
+		opacity = type(color) == "table" and (color[4] or 1) or 0.8
+		cooldown.PB4CustomSwipe = nil
+	else
+		cooldown.PB4CustomSwipe = true
+		opacity = math.max(0, math.min(1, opacity))
+	end
+	local r, g, b = 0, 0, 0
+	if type(color) == "table" then
+		r, g, b = color[1] or 1, color[2] or 1, color[3] or 1
+	end
+	local guard = cooldown._Swipe_Hook
+	if color then cooldown._Swipe_Hook = true end
+	cooldown:SetSwipeColor(r, g, b, opacity)
+	if color then cooldown._Swipe_Hook = guard end
+end

@@ -79,6 +79,19 @@ local function call_color_function(self, frame, bar_db, value, extra, icon)
 		bar_provider = false
 		bar_db = self:GetLayoutDB(frame)
 	end
+	if self.id == "HealthBar" and bar_db.gradient_background then
+		local color = bar_db.gradient_fill_color or {0, 0, 0}
+		return color[1], color[2], color[3], bar_db.alpha
+	end
+	if self.id == "ThreatBar" and bar_db.gradient then
+        local r, g, b
+        if frame.guid and frame.unit then
+            r, g, b = self:GetColor(frame, value)
+        else
+            r, g, b = self:GetExampleColor(frame)
+        end
+        return r, g, b, bar_db.alpha
+    end
 	local custom_color = bar_db.custom_color
 
 	if not self.GetColor then
@@ -203,7 +216,14 @@ local function call_background_color_function(self, frame, bar_db, value, extra,
 		bar_provider = false
 		bar_db = self:GetLayoutDB(frame)
 	end
+	if self.id == "HealthBar" and bar_db.gradient_background and self.GetGradientBackgroundColor then
+		local r, g, b = self:GetGradientBackgroundColor(frame, value)
+		return r, g, b, bar_db.background_alpha
+	end
 	local custom_background = bar_db.custom_background
+	if self.id == "HealthBar" and not custom_background and bar_db.match_fill_background == false then
+		return 0.08, 0.08, 0.08, bar_db.background_alpha
+	end
 
 	if not self.GetBackgroundColor then
 		if custom_background then
@@ -418,12 +438,29 @@ function BarModule:UpdateFrame(frame)
 
 	control:SetValue(value)
 	local r, g, b, a, atlas = call_color_function(self, frame, nil, value, extra or 0, icon)
-	control:SetColor(r, g, b)
-	control:SetNormalAlpha(a)
+    local swapped = db.gradient_background and (id == "PowerBar" or id == "CastBar" or id == "ThreatBar")
+    if swapped then
+        local br, bg, bb = r, g, b
+        local background_alpha = db.background_alpha or 1
+        if id == "CastBar" and self.GetBackgroundColor then
+            local _, _, _, visibility = self:GetBackgroundColor(frame, value, extra or 0, icon)
+            if visibility ~= nil then background_alpha = background_alpha * visibility end
+        end
+        local color = db.gradient_fill_color or {0, 0, 0}
+        control:SetColor(color[1], color[2], color[3])
+        control:SetNormalAlpha(a)
+        control:SetBackgroundColor(br, bg, bb)
+        control:SetBackgroundAlpha(background_alpha)
+        -- A precolored power atlas would override the custom foreground tint.
+        atlas = nil
+    else
+		control:SetColor(r, g, b)
+		control:SetNormalAlpha(a)
 
-	r, g, b, a = call_background_color_function(self, frame, nil, value, extra or 0, icon)
-	control:SetBackgroundColor(r, g, b)
-	control:SetBackgroundAlpha(a)
+		r, g, b, a = call_background_color_function(self, frame, nil, value, extra or 0, icon)
+		control:SetBackgroundColor(r, g, b)
+		control:SetBackgroundAlpha(a)
+	end
 
 	if extra then
 		control:SetExtraValue(extra)

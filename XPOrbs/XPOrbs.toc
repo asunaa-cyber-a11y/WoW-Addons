@@ -1,0 +1,52 @@
+## Interface: 16001
+## Title: XP Orbs
+## Notes: Orbs fly from a killed mob to your XP bar, scaled to the XP gained.
+## Author: Talotan
+## X-License: GPL-3.0-or-later
+## X-Curse-Project-ID: 1807336
+## X-Wago-ID: ZKbqJJ61
+## Version: 1.5.0
+## IconTexture: Interface\AddOns\XPOrbs\media\icon-list
+## AddonCompartmentFunc: XPOrbs_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: XPOrbs_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: XPOrbs_OnAddonCompartmentLeave
+## SavedVariables: XPOrbsDB
+
+Libs\LibStub\LibStub.lua
+Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
+Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
+
+Templates.xml
+Core.lua
+Profiles.lua
+logic\XPParse.lua
+logic\OrbMath.lua
+logic\KillMatcher.lua
+logic\MobEstimate.lua
+logic\Engaged.lua
+logic\Chime.lua
+Plates.lua
+Target.lua
+Picker.lua
+Mouseover.lua
+Sound.lua
+Orbs.lua
+OrbsCommands.lua
+Shapes.lua
+Calib.lua
+Kills.lua
+Sources.lua
+OptionsKit.lua
+ColourPicker.lua
+OptionsLook.lua
+OptionsProfiles.lua
+OptionsPages.lua
+Options.lua
+StatusWindow.lua
+ShapePreview.lua
+Anchor.lua
+Preview.lua
+Setup.lua
+Minimap.lua
+

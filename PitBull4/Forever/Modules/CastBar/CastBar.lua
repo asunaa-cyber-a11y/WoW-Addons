@@ -21,6 +21,8 @@ PitBull4_CastBar:SetModuleType("secret_bar")
 PitBull4_CastBar:SetName(L["Cast bar"])
 PitBull4_CastBar:SetDescription(L["Show a cast bar."])
 PitBull4_CastBar:SetDefaults({
+	gradient_background = false,
+	gradient_fill_color = {0, 0, 0},
 	size = 1,
 	position = 10,
 	show_icon = true,
@@ -74,7 +76,7 @@ local spell_schools = {
  [20484] = 8,
  [339] = 8,
  [188196] = 8,
- [51505] = 8,
+ [51505] = 4, -- Lava Burst (Fire)
  [8004] = 8,
  [77472] = 8,
  [1064] = 8,
@@ -99,10 +101,65 @@ local spell_schools = {
  [1449] = 64,
  [12051] = 64,
 }
-local function get_school(id)
- if issecretvalue and issecretvalue(id) then return nil end
- if type(id) ~= "number" then return nil end
- return spell_schools[id]
+-- Additional Classic/Forever base spells. Rank variants are resolved by their
+-- localized client spell name, not by guessing from icon art or spell text.
+local classic_schools = {
+ [1] = {2643, 2764, 3018, 75},
+ [2] = {139, 2054, 596, 9484, 14914, 15237, 724, 879, 2812, 24275, 26573},
+ [4] = {2136, 11113, 5676, 6353, 5740, 8050, 1535},
+ [8] = {5176, 403, 421, 331, 332, 10622, 8042, 5570, 8946, 2782},
+ [16] = {10, 122, 120, 8056},
+ [32] = {589, 2944, 453, 605, 8129, 6789, 5782, 5484, 710, 1714, 980, 702, 704, 18223, 1490, 603, 18540, 689, 5138, 126, 1098, 17877},
+ [64] = {2912, 8921, 1510, 118, 1459, 1008, 604, 3561, 3562, 3563, 3565, 3566, 3567, 10059, 11416, 11417, 11418, 11419, 11420},
+}
+for school, ids in pairs(classic_schools) do
+ for _, id in ipairs(ids) do spell_schools[id] = school end
+end
+
+local function is_secret(value)
+ return issecretvalue and issecretvalue(value)
+end
+
+local function public_spell_name(id)
+ if is_secret(id) or type(id) ~= "number" then return nil end
+ if not C_Spell or not C_Spell.GetSpellName then return nil end
+ local ok, name = pcall(C_Spell.GetSpellName, id)
+ if ok and not is_secret(name) and type(name) == "string" and name ~= "" then return name end
+end
+
+local school_names, last_school_name_build
+local function build_school_names()
+ last_school_name_build = GetTime()
+ local names = {}
+ for id, school in pairs(spell_schools) do
+  local name = public_spell_name(id)
+  if name then
+   -- If two known spells share a name but have different schools, do not
+   -- guess the school of an unmapped rank with that name.
+   if names[name] == nil then names[name] = school
+   elseif names[name] ~= school then names[name] = false end
+  end
+ end
+ return names
+end
+
+local function get_school(id, cast_name)
+ -- Never classify a restricted cast using its protected spell ID or name.
+ if is_secret(id) or type(id) ~= "number" then return nil end
+ if spell_schools[id] then return spell_schools[id] end
+ local name = public_spell_name(id)
+ if not name and not is_secret(cast_name) and type(cast_name) == "string" then
+  name = cast_name
+ end
+ if not name then return nil end
+ school_names = school_names or build_school_names()
+ local school = school_names[name]
+ if school == nil and GetTime() - last_school_name_build >= 5 then
+  -- Some client spell records are not ready at login. Retry on a later cast.
+  school_names = build_school_names()
+  school = school_names[name]
+ end
+ return school or nil
 end
 
 local cast_data = {}
@@ -282,15 +339,23 @@ end
 
 function PitBull4_CastBar:GetSchoolColor(frame)
 	local data = cast_data[frame.unit]
-	if not data then return end
 	local db = self:GetLayoutDB(frame)
-	if db.color_by_spell_school and data.school and (data.casting or data.channeling) then
+	if not db.color_by_spell_school then return end
+	if not data then
+		if frame.force_show then
+			return unpack((db.spell_school_colors and db.spell_school_colors[32]) or school_defaults[32])
+		end
+		return
+	end
+	if data.school and (data.casting or data.channeling) then
 		local color = (db.spell_school_colors and db.spell_school_colors[data.school]) or school_defaults[data.school]
 		if color then
 			if db.school_interrupt_override ~= false then
 				local fallback = data.channeling and channel_uninterruptible_color or casting_uninterruptible_color
-				if (issecretvalue and issecretvalue(data.uninterruptible)) or data.uninterruptible then
+				if is_secret(data.uninterruptible) then
 					return EvaluateColorValuesFromBoolean(data.uninterruptible, fallback, CreateColor(unpack(color)))
+				elseif data.uninterruptible then
+					return fallback.r, fallback.g, fallback.b
 				end
 				return unpack(color)
 			end
@@ -411,9 +476,15 @@ function PitBull4_CastBar:UpdateInfo(event, unit, event_cast_id, interrupted_by,
 
 	-- casting
 	if spell then
-		data.school = get_school(spell_id)
-		if not data.school and (event == "UNIT_SPELLCAST_START" or event == "UNIT_SPELLCAST_CHANNEL_START" or event == "UNIT_SPELLCAST_EMPOWER_START") then
-			data.school = get_school(event_spell_id)
+		data.school = get_school(spell_id, spell)
+		-- Only use a public start-event ID if the cast query did not provide an
+		-- ID and the event is for the same public cast-bar ID. Never use an
+		-- event as a way to infer a protected spell's identity.
+		if not data.school and not is_secret(spell_id) and spell_id == nil
+			and not is_secret(cast_id) and not is_secret(event_cast_id)
+			and cast_id ~= nil and cast_id == event_cast_id
+			and (event == "UNIT_SPELLCAST_START" or event == "UNIT_SPELLCAST_CHANNEL_START" or event == "UNIT_SPELLCAST_EMPOWER_START") then
+			data.school = get_school(event_spell_id, spell)
 		end
 		data.spell = spell
 		local custom_icon
@@ -466,7 +537,36 @@ end
 
 
 PitBull4_CastBar:SetLayoutOptionsFunction(function(self)
-	return "auto_hide", {
+	return "gradient_background", {
+        name = "Custom fill / colored background",
+        desc = "Move the normal cast or channel color to the empty portion of the bar. Use a custom color for the filled portion. Full opacity and Empty opacity remain independent.",
+        type = "toggle",
+        get = function() return PitBull4.Options.GetLayoutDB(self).gradient_background end,
+        set = function(_, v)
+            PitBull4.Options.GetLayoutDB(self).gradient_background = v
+            PitBull4.Options.UpdateFrames()
+        end,
+    }, "gradient_fill_color", {
+        name = "Cast fill color",
+        desc = "Color of the filled portion in colored-background mode. Black by default.",
+        type = "color",
+        get = function() return unpack(PitBull4.Options.GetLayoutDB(self).gradient_fill_color or {0, 0, 0}) end,
+        set = function(_, r, g, b)
+            PitBull4.Options.GetLayoutDB(self).gradient_fill_color = {r, g, b}
+            PitBull4.Options.UpdateFrames()
+        end,
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+    }, "gradient_fill_alpha", {
+        name = "Cast fill opacity",
+        desc = "Adjust the filled portion only; the colored empty portion does not show through it.",
+        type = "range", min = 0, max = 1, step = 0.01, bigStep = 0.05, isPercent = true,
+        get = function() return PitBull4.Options.GetLayoutDB(self).alpha or 1 end,
+        set = function(_, v)
+            PitBull4.Options.GetLayoutDB(self).alpha = v
+            PitBull4.Options.UpdateFrames()
+        end,
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+    }, "auto_hide", {
 		name = L["Auto-hide"],
 		desc = L["Automatically hide the cast bar when not casting."],
 		type = "toggle",
@@ -580,7 +680,7 @@ PitBull4_CastBar:SetColorOptionsFunction(function(self)
 				end,
 				set = function(info, r, g, b)
 					self.db.profile.global.casting_uninterruptible_color = { r, g, b }
-					casting_interruptible_color:SetRGB(r, g, b)
+					casting_uninterruptible_color:SetRGB(r, g, b)
 					self:UpdateAll()
 				end,
 				order = 2,

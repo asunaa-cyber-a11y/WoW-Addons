@@ -115,7 +115,11 @@ function StatusBar:GetDeficit()
 end
 
 function StatusBar:SetBackgroundColor(r, g, b, a)
-	self.bg:SetVertexColor(r or 0, g or 0, b or 0, a or 1)
+	if hasanysecretvalues(r, g, b, a) then
+		self.bg:SetVertexColor(r, g, b, a)
+	else
+		self.bg:SetVertexColor(r or 0, g or 0, b or 0, a or 1)
+	end
 end
 function StatusBar:GetBackgroundColor()
 	return self.bg:GetVertexColor()

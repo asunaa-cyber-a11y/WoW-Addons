@@ -234,7 +234,8 @@ local function get_all_bars(frame)
 	end
 
 	for id, module in PitBull4:IterateModulesOfType('indicator') do
-		if frame[id] and module:GetLayoutDB(layout).side then
+		if frame[id] and module:GetLayoutDB(layout).side
+			and not (id == 'Totems' and module:GetLayoutDB(layout).custom_position) then
 			bars[#bars+1] = id
 		end
 	end
@@ -604,7 +605,8 @@ local function get_all_indicators_and_texts(frame)
 	local layout = frame.layout
 
 	for id, module in PitBull4:IterateModulesOfType('indicator', 'custom_text') do
-		if frame[id] and not module:GetLayoutDB(layout).side then
+		if frame[id] and not module:GetLayoutDB(layout).side
+			and not (id == 'Totems' and module:GetLayoutDB(layout).custom_position) then
 			indicators_and_texts[#indicators_and_texts+1] = id
 		end
 	end
@@ -940,7 +942,8 @@ end
 
 function position_indicator_on_bar:left(indicator, bar)
 	local attach
-	if bar.icon then
+	-- Cast bar text must stay on the fixed bar, never the moving fill/background.
+	if bar.icon and bar ~= self.CastBar then
 		if bar.reverse then
 			attach = bar.bg
 		else
@@ -972,7 +975,8 @@ function position_indicator_on_bar:center(indicator, bar, _, indicators_and_text
 end
 function position_indicator_on_bar:right(indicator, bar)
 	local attach
-	if bar.icon then
+	-- Cast bar text must stay on the fixed bar, never the moving fill/background.
+	if bar.icon and bar ~= self.CastBar then
 		if bar.reverse then
 			attach = bar.fg
 		else
@@ -992,7 +996,8 @@ function position_indicator_on_bar:right(indicator, bar)
 end
 function position_indicator_on_bar:top(indicator, bar, _, indicators_and_texts)
 	local attach
-	if bar.icon then
+	-- Cast bar text must stay on the fixed bar, never the moving fill/background.
+	if bar.icon and bar ~= self.CastBar then
 		if bar.reverse then
 			attach = bar.fg
 		else
@@ -1016,7 +1021,8 @@ function position_indicator_on_bar:top(indicator, bar, _, indicators_and_texts)
 end
 function position_indicator_on_bar:bottom(indicator, bar, _, indicators_and_texts)
 	local attach
-	if bar.icon then
+	-- Cast bar text must stay on the fixed bar, never the moving fill/background.
+	if bar.icon and bar ~= self.CastBar then
 		if bar.reverse then
 			attach = bar.bg
 		else
@@ -1900,6 +1906,9 @@ function UnitFrame:UpdateLayout(should_update_texts)
 		end
 	end
 	update_indicator_and_text_layout(self)
+	if self.Totems and PitBull4.Totems and PitBull4.Totems.ApplyCustomPosition then
+		PitBull4.Totems:ApplyCustomPosition(self)
+	end
 	local border = PitBull4.AncientDruidBorderModule
 	if border then border:RefreshBarBorders(self) end
  local background = PitBull4.DetachedBackgroundModule

@@ -17,6 +17,8 @@ PitBull4_PowerBar:SetName(L["Power bar"])
 PitBull4_PowerBar:SetDescription(L["Show a bar for your primary resource."])
 PitBull4_PowerBar.allow_animations = true
 PitBull4_PowerBar:SetDefaults({
+	gradient_background = false,
+	gradient_fill_color = {0, 0, 0},
 	position = 2,
 	hide_no_mana = false,
 	-- Midnight returns an ordinary (non-secret) zero maximum for units that do
@@ -222,7 +224,36 @@ PitBull4_PowerBar:SetLayoutOptionsFunction(function(self)
 		PitBull4.Options.UpdateFrames()
 	end
 
-	return 'hide_no_mana', {
+	return "gradient_background", {
+        name = "Custom fill / colored background",
+        desc = "Move the normal resource color to the empty portion of the bar. Use a custom color for the filled portion. Full opacity and Empty opacity remain independent.",
+        type = "toggle",
+        get = function() return PitBull4.Options.GetLayoutDB(self).gradient_background end,
+        set = function(_, v)
+            PitBull4.Options.GetLayoutDB(self).gradient_background = v
+            PitBull4.Options.UpdateFrames()
+        end,
+    }, "gradient_fill_color", {
+        name = "Power fill color",
+        desc = "Color of the filled portion in colored-background mode. Black by default.",
+        type = "color",
+        get = function() return unpack(PitBull4.Options.GetLayoutDB(self).gradient_fill_color or {0, 0, 0}) end,
+        set = function(_, r, g, b)
+            PitBull4.Options.GetLayoutDB(self).gradient_fill_color = {r, g, b}
+            PitBull4.Options.UpdateFrames()
+        end,
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+    }, "gradient_fill_alpha", {
+        name = "Power fill opacity",
+        desc = "Adjust the filled portion only; the colored empty portion does not show through it.",
+        type = "range", min = 0, max = 1, step = 0.01, bigStep = 0.05, isPercent = true,
+        get = function() return PitBull4.Options.GetLayoutDB(self).alpha or 1 end,
+        set = function(_, v)
+            PitBull4.Options.GetLayoutDB(self).alpha = v
+            PitBull4.Options.UpdateFrames()
+        end,
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+    }, 'hide_no_mana', {
 		name = L["Hide non-mana"],
 		desc = L["Hides the power bar if the unit's current power is not mana."],
 		type = "toggle",

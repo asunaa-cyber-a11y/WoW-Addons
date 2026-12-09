@@ -26,6 +26,31 @@ function MicroMenuMod:SetupOptions()
 			width = "full",
 		}
 		self.optionobject:AddElement("general", "enabled", enabled)
+		self.optionobject:AddElement("general", "dreamSelectedGlow", {
+			type = "toggle", order = 85,
+			name = "Selected button glow (Dream)",
+			desc = "Show a glowing border while a Micro Menu button is selected. Requires the Masque Dream skin.",
+			width = "full",
+			get = function() return self.db.profile.dreamSelectedGlow end,
+			set = function(_, value)
+				self.db.profile.dreamSelectedGlow = value
+				self:RefreshDreamMicroMenu()
+			end,
+		})
+		self.optionobject:AddElement("general", "dreamSelectedGlowColor", {
+			type = "color", order = 85.1, hasAlpha = true,
+			name = "Selected glow color / opacity",
+			desc = "Choose the color and transparency of the selected Micro Menu button border.",
+			get = function()
+				local c = self.db.profile.dreamSelectedGlowColor
+				return c.r, c.g, c.b, c.a
+			end,
+			set = function(_, r, g, b, a)
+				self.db.profile.dreamSelectedGlowColor = {r = r, g = g, b = b, a = a or 1}
+				self:RefreshDreamMicroMenu()
+			end,
+			disabled = function() return not self.db.profile.dreamSelectedGlow end,
+		})
 
 		self.disabledoptions = {
 			general = {

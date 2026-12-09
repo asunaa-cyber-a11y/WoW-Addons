@@ -448,6 +448,7 @@ local function set_aura(frame, db, aura_controls, aura, i, is_friend)
 	count_text:SetTextColor(count_color[1],count_color[2],count_color[3],count_color[4])
 	count_text:SetText(aura.applications > 1 and aura.applications or "")
 
+	PitBull4_Aura:ApplySwipeOpacity(control.cooldown, db)
 	if db.cooldown[rule] and aura.duration and aura.duration > 0 then
 		local cooldown = control.cooldown
 		-- Avoid updating the cooldown frame if nothing changed to stop the flashing Aura
@@ -470,7 +471,27 @@ local function set_aura(frame, db, aura_controls, aura, i, is_friend)
 		cooldown_text:SetFont(font, font_size, "OUTLINE")
 		cooldown_text:ClearAllPoints()
 		local anchor = cooldown_text_db.anchor
-		cooldown_text:SetPoint(anchor,control,anchor,cooldown_text_db.offset_x,cooldown_text_db.offset_y)
+		local offset_x, offset_y = cooldown_text_db.offset_x, cooldown_text_db.offset_y
+		-- Keep the timer text inside the icon when inner aura borders are enabled,
+		-- so thicker 1-3 pixel borders do not overlap the glyphs.
+		if border_db and border_db.enabled then
+			local pad = tonumber(border_db.thickness) or 0
+			pad = math.max(0, math.min(3, pad))
+			if pad > 0 then
+				local a = tostring(anchor or "")
+				if a:find("TOP", 1, true) then
+					offset_y = offset_y - pad
+				elseif a:find("BOTTOM", 1, true) then
+					offset_y = offset_y + pad
+				end
+				if a:find("LEFT", 1, true) then
+					offset_x = offset_x + pad
+				elseif a:find("RIGHT", 1, true) then
+					offset_x = offset_x - pad
+				end
+			end
+		end
+		cooldown_text:SetPoint(anchor,control,anchor,offset_x,offset_y)
 		local color_by_time = cooldown_text_db.color_by_time
 		if not color_by_time then
 			cooldown_text:SetTextColor(r,g,b,a)

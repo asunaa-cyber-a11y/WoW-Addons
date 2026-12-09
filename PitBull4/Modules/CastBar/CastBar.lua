@@ -12,6 +12,8 @@ PitBull4_CastBar:SetModuleType("bar")
 PitBull4_CastBar:SetName(L["Cast bar"])
 PitBull4_CastBar:SetDescription(L["Show a cast bar."])
 PitBull4_CastBar:SetDefaults({
+	gradient_background = false,
+	gradient_fill_color = {0, 0, 0},
 	size = 1,
 	position = 10,
 	show_icon = true,
@@ -340,7 +342,36 @@ function PitBull4_CastBar:INSTANCE_ENCOUNTER_ENGAGE_UNIT()
 end
 
 PitBull4_CastBar:SetLayoutOptionsFunction(function(self)
-	return 'auto_hide', {
+	return "gradient_background", {
+        name = "Custom fill / colored background",
+        desc = "Move the normal cast or channel color to the empty portion of the bar. Use a custom color for the filled portion. Full opacity and Empty opacity remain independent.",
+        type = "toggle",
+        get = function() return PitBull4.Options.GetLayoutDB(self).gradient_background end,
+        set = function(_, v)
+            PitBull4.Options.GetLayoutDB(self).gradient_background = v
+            PitBull4.Options.UpdateFrames()
+        end,
+    }, "gradient_fill_color", {
+        name = "Cast fill color",
+        desc = "Color of the filled portion in colored-background mode. Black by default.",
+        type = "color",
+        get = function() return unpack(PitBull4.Options.GetLayoutDB(self).gradient_fill_color or {0, 0, 0}) end,
+        set = function(_, r, g, b)
+            PitBull4.Options.GetLayoutDB(self).gradient_fill_color = {r, g, b}
+            PitBull4.Options.UpdateFrames()
+        end,
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+    }, "gradient_fill_alpha", {
+        name = "Cast fill opacity",
+        desc = "Adjust the filled portion only; the colored empty portion does not show through it.",
+        type = "range", min = 0, max = 1, step = 0.01, bigStep = 0.05, isPercent = true,
+        get = function() return PitBull4.Options.GetLayoutDB(self).alpha or 1 end,
+        set = function(_, v)
+            PitBull4.Options.GetLayoutDB(self).alpha = v
+            PitBull4.Options.UpdateFrames()
+        end,
+        hidden = function() return not PitBull4.Options.GetLayoutDB(self).gradient_background end,
+    }, 'auto_hide', {
 		name = L["Auto-hide"],
 		desc = L["Automatically hide the cast bar when not casting."],
 		type = 'toggle',
