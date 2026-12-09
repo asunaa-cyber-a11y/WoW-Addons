@@ -1,0 +1,4 @@
+## Interface: 16001
+## Title: Masque: Ancient Druid
+## Dependencies: Masque
+Skin.lua
